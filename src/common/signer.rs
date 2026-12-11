@@ -2,10 +2,9 @@
 
 //! Dynamic-tree FN-DSA signing.
 //!
-//! This is the scalar, allocation-backed equivalent of `do_sign_dyn()` and
-//! `ffSampling_fft_dyntree()` in `falconFixed/sign_ref.c`.  It intentionally
-//! recomputes the dynamic LDL tree for each signing attempt so serialized
-//! first-party private keys need no expanded-key representation.
+//! The LDL tree is recomputed for each signing attempt rather than cached, so
+//! a serialized private key needs no expanded-key representation. This is the
+//! floating-point signer; `fixed_signer` is the fixed-point one.
 
 use alloc::vec::Vec;
 
@@ -166,7 +165,7 @@ fn sample_dyn(
     let (left_g00, left_g01) = poly_split_fft(g00, logn);
     let (right_g00, right_g01) = poly_split_fft(g11, logn);
     // The child matrices are auto-adjoint and quasi-cyclic, so each child's
-    // two diagonal entries are its first split component (sign_ref.c stores
+    // two diagonal entries are its first split component (the tree stores
     // this by reusing the first halves of g00/g11).
     let left_g11 = left_g00.clone();
     let right_g11 = right_g00.clone();

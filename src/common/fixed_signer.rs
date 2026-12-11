@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-//! Fixed-point dynamic-tree FN-DSA signing.
+//! Fixed-point dynamic-tree signing.
 //!
-//! This is the mode-2 counterpart of `signer.rs`: the tree, FFT, LDL
-//! decomposition, and sampler all use Q64.64 [`Fxp`] values. It is separate
-//! from the standard floating-point signer so selecting the fixed backend
-//! cannot silently execute IEEE-754 arithmetic.
+//! This is the Q32.64 counterpart of `signer.rs`: the Gram matrix, the LDL
+//! decomposition, the FFT and the sampler all run on [`Rx`] values. Keeping it
+//! separate from the floating-point signer means selecting the fixed backend
+//! cannot silently fall back to IEEE-754 arithmetic.
 
 use alloc::vec::Vec;
 
@@ -14,45 +14,63 @@ use super::{
         fft, ifft, poly_add, poly_ldl_fft, poly_merge_fft, poly_mul_fft, poly_muladj_fft,
         poly_mulconst, poly_mulselfadj_fft, poly_neg, poly_split_fft, poly_sub,
     },
-    fxp::Fxp,
+    rx::Rx,
     sampler::SamplingRng,
     verify::verify_raw,
 };
 
-const INV_Q: Fxp = Fxp::from_raw(0x0000_0000_0000_0000_0005_5538_E425_E9E1);
-const INV_2_SQRSIGMA0: Fxp = Fxp::from_raw(0x0000_0000_0000_0000_269F_1783_0777_8416);
-const LOG2: Fxp = Fxp::from_raw(0x0000_0000_0000_0000_B172_17F7_D1CF_79AC);
-const INV_LOG2: Fxp = Fxp::from_raw(0x0000_0000_0000_0001_7154_7652_B82F_E177);
+/// `1/q`
+const INV_Q: Rx = Rx::from_limbs([3_827_689_952, 349_496, 0]);
+/// `1 / (2 * 1.8205^2)`
+const INV_2_SQRSIGMA0: Rx = Rx::from_limbs([125_273_110, 647_960_451, 0]);
+/// `log(2)`
+const LOG2: Rx = Rx::from_limbs([3_520_035_244, 2_977_044_471, 0]);
+/// `1 / log(2)`
+const INV_LOG2: Rx = Rx::from_limbs([3_090_145_655, 1_901_360_722, 1]);
 
-const INV_SIGMA: [Fxp; 11] = [
-    Fxp::ZERO,
-    Fxp::from_raw(0x01C4_8EB7_E241_69A5),
-    Fxp::from_raw(0x01BE_50A5_48CA_ED8F),
-    Fxp::from_raw(0x01B8_52EE_09E7_62BD),
-    Fxp::from_raw(0x01AF_C5ED_3CAD_A35C),
-    Fxp::from_raw(0x01A7_B3B0_976B_3ED1),
-    Fxp::from_raw(0x01A0_1128_2CA9_C97E),
-    Fxp::from_raw(0x0198_D49C_E5F2_7362),
-    Fxp::from_raw(0x0191_F57C_56ED_9EE1),
-    Fxp::from_raw(0x018B_6C2D_E64C_7CA6),
-    Fxp::from_raw(0x0185_31EF_6311_AE2A),
+/// For `logn` in `[1, 10]` and `n = 2^logn`:
+///
+/// ```text
+///     q          = 12289
+///     gs_norm    = (117/100) * sqrt(q)
+///     bitsec     = max(2, n / 4)
+///     eps        = 1 / sqrt(bitsec * 2^64)
+///     smoothz2n  = sqrt(log(4 * n * (1 + 1/eps)) / pi) / sqrt(2 * pi)
+///     sigma      = smoothz2n * gs_norm
+///     sigma_min  = sigma / gs_norm = smoothz2n
+/// ```
+///
+/// [`INV_SIGMA`] holds `1/sigma` and [`SIGMA_MIN`] holds `sigma_min`, both
+/// indexed by `logn`; entry 0 is unused.
+const INV_SIGMA: [Rx; 11] = [
+    Rx::ZERO,
+    Rx::from_limbs([3_795_937_681, 29_658_807, 0]), // 0.0069054793295940881448815
+    Rx::from_limbs([1_221_258_620, 29_249_701, 0]), // 0.0068102267767177965870212
+    Rx::from_limbs([166_159_018, 28_857_070, 0]),   // 0.0067188101910722700669046
+    Rx::from_limbs([1_018_012_490, 28_296_685, 0]), // 0.0065883354370073655839959
+    Rx::from_limbs([2_540_388_031, 27_767_728, 0]), // 0.0064651781207602891112483
+    Rx::from_limbs([749_324_652, 27_267_368, 0]),   // 0.0063486788828078985751774
+    Rx::from_limbs([3_857_871_696, 26_793_116, 0]), // 0.0062382586529084365148390
+    Rx::from_limbs([1_458_413_264, 26_342_780, 0]), // 0.0061334065020930252434828
+    Rx::from_limbs([3_863_772_309, 25_914_413, 0]), // 0.0060336696681577231819900
+    Rx::from_limbs([1_662_103_065, 25_506_287, 0]), // 0.0059386453095331151138571
 ];
 
-const SIGMA_MIN: [Fxp; 11] = [
-    Fxp::ZERO,
-    Fxp::from_raw(0x0000_0000_0000_0001_1DD3_8064_4568_B615),
-    Fxp::from_raw(0x0000_0000_0000_0001_21D2_EDCA_D862_674A),
-    Fxp::from_raw(0x0000_0000_0000_0001_25C4_6E1A_A7C7_A112),
-    Fxp::from_raw(0x0000_0000_0000_0001_2B95_C574_AFB2_49AB),
-    Fxp::from_raw(0x0000_0000_0000_0001_314A_BC7F_E22B_5EB6),
-    Fxp::from_raw(0x0000_0000_0000_0001_36E4_E347_5D7C_34FB),
-    Fxp::from_raw(0x0000_0000_0000_0001_3C65_A66A_1C22_3924),
-    Fxp::from_raw(0x0000_0000_0000_0001_41CE_5358_CB39_FB5A),
-    Fxp::from_raw(0x0000_0000_0000_0001_4720_1BF1_F7A7_4A9C),
-    Fxp::from_raw(0x0000_0000_0000_0001_4C5C_1999_0C76_3C10),
+const SIGMA_MIN: [Rx; 11] = [
+    Rx::ZERO,
+    Rx::from_limbs([1_164_490_260, 500_400_228, 1]), // 1.1165085072329102588735
+    Rx::from_limbs([3_630_327_625, 567_471_562, 1]), // 1.1321247692325272405527
+    Rx::from_limbs([2_814_877_969, 633_630_234, 1]), // 1.1475285353733668684329
+    Rx::from_limbs([2_947_697_067, 731_235_700, 1]), // 1.1702540788534828939955
+    Rx::from_limbs([3_794_493_109, 826_981_503, 1]), // 1.1925466358390344010919
+    Rx::from_limbs([1_568_421_115, 920_970_055, 1]), // 1.2144300507766139921094
+    Rx::from_limbs([472_004_899, 1_013_294_698, 1]), // 1.2359260567719808789999
+    Rx::from_limbs([3_409_574_745, 1_104_040_792, 1]), // 1.2570545284063214162514
+    Rx::from_limbs([4_154_935_963, 1_193_286_641, 1]), // 1.2778336969128335860106
+    Rx::from_limbs([209_075_216, 1_281_104_281, 1]), // 1.2982803343442918539777
 ];
 
-/// Produce one candidate using only the mode-2 fixed arithmetic path.
+/// Produce one candidate signature using only fixed-point arithmetic.
 pub(crate) fn sign_raw(
     f: &[i8],
     g: &[i8],
@@ -101,7 +119,7 @@ pub(crate) fn sign_raw(
 
     let mut t0 = challenge
         .iter()
-        .map(|&coefficient| Fxp::from_i64(i64::from(coefficient)))
+        .map(|&coefficient| Rx::from_i32(i32::from(coefficient)))
         .collect::<Vec<_>>();
     fft(&mut t0, logn);
     let mut t1 = t0.clone();
@@ -143,10 +161,10 @@ pub(crate) fn sign_raw(
     verify_raw(challenge, &s2, public, logn).then_some(s2)
 }
 
-fn to_fft(values: &[i8]) -> Vec<Fxp> {
+fn to_fft(values: &[i8]) -> Vec<Rx> {
     let mut output = values
         .iter()
-        .map(|&coefficient| Fxp::from_i64(i64::from(coefficient)))
+        .map(|&coefficient| Rx::from_i32(i32::from(coefficient)))
         .collect::<Vec<_>>();
     let logn = output.len().trailing_zeros();
     fft(&mut output, logn);
@@ -155,19 +173,19 @@ fn to_fft(values: &[i8]) -> Vec<Fxp> {
 
 #[allow(clippy::too_many_arguments)]
 fn sample_dyn(
-    t0: &mut Vec<Fxp>,
-    t1: &mut Vec<Fxp>,
-    g00: &mut Vec<Fxp>,
-    g01: &mut Vec<Fxp>,
-    g11: &mut Vec<Fxp>,
+    t0: &mut Vec<Rx>,
+    t1: &mut Vec<Rx>,
+    g00: &mut Vec<Rx>,
+    g01: &mut Vec<Rx>,
+    g11: &mut Vec<Rx>,
     original_logn: u32,
     logn: u32,
     sampler: &mut FixedSampler<'_>,
 ) -> Option<()> {
     if logn == 0 {
-        let isigma = g00[0].sqrt_tree()?.mul(INV_SIGMA[original_logn as usize]);
-        t0[0] = Fxp::from_i64(sampler.sample(t0[0], isigma)?);
-        t1[0] = Fxp::from_i64(sampler.sample(t1[0], isigma)?);
+        let isigma = g00[0].sqrt()?.mul(INV_SIGMA[original_logn as usize]);
+        t0[0] = Rx::from_i32(sampler.sample(t0[0], isigma));
+        t1[0] = Rx::from_i32(sampler.sample(t1[0], isigma));
         return Some(());
     }
 
@@ -220,7 +238,7 @@ fn sample_dyn(
 
 struct FixedSampler<'a> {
     rng: &'a mut SamplingRng,
-    sigma_min: Fxp,
+    sigma_min: Rx,
 }
 
 impl<'a> FixedSampler<'a> {
@@ -231,28 +249,39 @@ impl<'a> FixedSampler<'a> {
         }
     }
 
-    fn sample(&mut self, mu: Fxp, isigma: Fxp) -> Option<i64> {
+    /// Sample an integer from a Gaussian of centre `mu` and inverse standard
+    /// deviation `isigma`.
+    ///
+    /// The centre is split as `mu = s + r` with `s` an integer and
+    /// `0 <= r < 1`; only `r` reaches the rejection loop. Candidates come from
+    /// a bimodal distribution with modes at 0 and 1, which dominates the
+    /// target Gaussian everywhere, so plain rejection sampling is valid.
+    fn sample(&mut self, mu: Rx, isigma: Rx) -> i32 {
         let integer = mu.floor();
-        let fractional = mu.sub(Fxp::from_i64(integer));
+        let fractional = mu.sub(Rx::from_i32(integer));
+        // dss = 1 / (2 * sigma^2)
         let dss = isigma.sqr().half();
-        let ccs = self.sigma_min.mul(isigma);
+        // ccs = sigma_min / sigma
+        let ccs = self.sigma_min.mul(isigma).ufrac();
         loop {
-            let z0 = gaussian0_sampler(self.rng);
-            let bit = i64::from(next_byte(self.rng) & 1);
+            let (z0, bit) = gaussian0(self.rng);
             let z = bit + ((bit << 1) - 1) * z0;
-            let delta = Fxp::from_i64(z).sub(fractional);
-            let exponent = delta
+            // x = ((z - r)^2) / (2 * sigma^2) - ((z - b)^2) / (2 * sigma0^2)
+            let exponent = Rx::from_i32(z)
+                .sub(fractional)
                 .sqr()
                 .mul(dss)
-                .sub(Fxp::from_i64(z0 * z0).mul(INV_2_SQRSIGMA0));
-            if ber_exp(self.rng, exponent, ccs)? {
-                return Some(integer + z);
+                .sub(Rx::from_i32(z0 * z0).mul(INV_2_SQRSIGMA0));
+            if ber_exp(self.rng, exponent, ccs) {
+                return integer.wrapping_add(z);
             }
         }
     }
 }
 
-fn gaussian0_sampler(rng: &mut SamplingRng) -> i64 {
+/// Draw a non-negative value from the half-Gaussian of standard deviation
+/// `sigma0 = 1.8205`, together with one extra random bit.
+fn gaussian0(rng: &mut SamplingRng) -> (i32, i32) {
     const DIST: [u32; 57] = [
         10_745_844, 3_068_844, 3_741_698, 5_559_083, 1_580_863, 8_248_194, 2_260_429, 13_669_192,
         2_736_639, 708_981, 4_421_575, 10_046_180, 169_348, 7_122_675, 4_136_815, 30_538,
@@ -263,68 +292,102 @@ fn gaussian0_sampler(rng: &mut SamplingRng) -> i64 {
     ];
     let low = next_u64(rng);
     let high = u32::from(next_byte(rng));
+    let bit = (low & 1) as i32;
     let value = [
         low as u32 & 0x00FF_FFFF,
         (low >> 24) as u32 & 0x00FF_FFFF,
         ((low >> 48) as u32 & 0xFFFF) | (high << 16),
     ];
-    DIST.chunks_exact(3)
+    let z0 = DIST
+        .chunks_exact(3)
         .map(|threshold| {
-            i64::from(
+            i32::from(
                 value[2] < threshold[0]
                     || (value[2] == threshold[0]
                         && (value[1] < threshold[1]
                             || (value[1] == threshold[1] && value[0] < threshold[2]))),
             )
         })
-        .sum()
+        .sum();
+    (z0, bit)
 }
 
-fn ber_exp(rng: &mut SamplingRng, exponent: Fxp, ccs: Fxp) -> Option<bool> {
+/// Sample a bit that is true with probability `ccs * exp(-exponent)`, for
+/// `exponent >= 0` and `ccs` in `[0, 1)` scaled by `2^64`.
+fn ber_exp(rng: &mut SamplingRng, exponent: Rx, ccs: u64) -> bool {
+    // Reduce modulo log(2): exponent = shift * log(2) + remainder, with
+    // 0 <= remainder < log(2).
     let exponent = exponent.max_zero();
-    let mut shift = exponent.mul(INV_LOG2).floor().max(0) as u32;
-    let remainder = exponent.sub(Fxp::from_i64(i64::from(shift)).mul(LOG2));
-    shift = shift.min(63);
-    let threshold = (expm_p63(remainder, ccs)? << 1).wrapping_sub(1) >> shift;
+    let shift = exponent.mul(INV_LOG2).floor();
+    let remainder = exponent.sub(Rx::from_i32(shift).mul(LOG2));
+
+    // Saturate the shift at 63. Reaching 64 requires the half-Gaussian to
+    // produce z >= 13, with probability about 2^-32, and the result would then
+    // be true with probability below 2^-64, so the bias introduced is under
+    // 2^-96 and needs about 2^192 samples to be observable.
+    let shift = (shift as u32 | ((63u32.wrapping_sub(shift as u32)) >> 26)) & 63;
+
+    // expm_p63() is scaled by 63 bits; scale up by one more, then shift down
+    // by `shift`. Subtracting one keeps the value inside 64 bits when
+    // remainder is zero, a bias far below expm_p63()'s own 51-bit precision.
+    let threshold = ((expm_p63(remainder.ufrac(), ccs) << 1).wrapping_sub(1)) >> shift;
+
+    // Compare against a uniform 64-bit value, consuming bytes only as long as
+    // they tie. The generator is cryptographically strong, so the early exit
+    // reveals nothing.
     for bit in (0..64).step_by(8).rev() {
         let draw = next_byte(rng);
         let expected = (threshold >> bit) as u8;
-        if draw != expected || bit == 0 {
-            return Some(draw < expected);
+        if draw != expected {
+            return draw < expected;
         }
     }
-    Some(false)
+    false
 }
 
-/// FACCT's `exp(-x)` polynomial evaluated in Q64.64 and converted to Q63.
-fn expm_p63(x: Fxp, ccs: Fxp) -> Option<u64> {
-    const COEFFICIENTS: [i128; 15] = [
-        0x0000_0008_E823_0747,
-        0x0000_006C_A919_F80D,
-        0x0000_049F_B97E_2814,
-        0x0000_2E3B_273B_C08C,
-        0x0001_A019_EB1E_DF08,
-        0x000D_00D0_39EF_2DC8,
-        0x005B_05B0_60B6_1FD4,
-        0x0222_2222_1C0C_DFA0,
-        0x0AAA_AAAA_A0E1_E000,
-        0x2AAA_AAAA_AB03_FE00,
-        0x8000_0000_0005_6800,
-        0xFFFF_FFFF_FFFE_9421,
-        0,
-        0,
-        0,
+/// `round(ccs * exp(-x) * 2^63)`, for `0 <= x < log(2)` and `0 <= ccs < 1`,
+/// both given scaled by `2^64`. The result is in `[0, 2^63]`.
+///
+/// The polynomial approximation of `exp(-x)` is the one from FACCT
+/// (<https://eprint.iacr.org/2018/1234>). Coefficients run from the smallest
+/// term up to the constant one, and each Horner step keeps only the high half
+/// of the product, which is why the scaling factor is applied at the very end.
+fn expm_p63(x: u64, ccs: u64) -> u64 {
+    const COEFFICIENTS: [u64; 13] = [
+        0x0000_0004_7411_83A3,
+        0x0000_0036_548C_FC06,
+        0x0000_024F_DCBF_140A,
+        0x0000_171D_939D_E045,
+        0x0000_D00C_F58F_6F84,
+        0x0006_8068_1CF7_96E3,
+        0x002D_82D8_305B_0FEA,
+        0x0111_1111_0E06_6FD0,
+        0x0555_5555_5507_0F00,
+        0x1555_5555_5581_FF00,
+        0x4000_0000_0002_B400,
+        0x7FFF_FFFF_FFFF_4800,
+        0x8000_0000_0000_0000,
     ];
-    // The source constants are written from the smallest coefficient through
-    // one. Keeping the Horner loop explicit makes the signed subtraction
-    // convention match `fpr_expm_p63()`.
-    let mut y = Fxp::from_raw(COEFFICIENTS[0]);
-    for coefficient in COEFFICIENTS.iter().copied().skip(1).take(11) {
-        y = Fxp::from_raw(coefficient).sub(y.mul(x));
+
+    let mut y = COEFFICIENTS[0];
+    for coefficient in COEFFICIENTS.iter().skip(1) {
+        y = coefficient.wrapping_sub(high_product(x, y));
     }
-    y = Fxp::ONE.sub(y.mul(x));
-    let value = y.mul(ccs);
-    (!value.is_negative()).then_some((value.raw() as u128 >> 1) as u64)
+    // sigma_min is not tight, so ccs < 1 and the result is not truncated to 0.
+    high_product(ccs, y)
+}
+
+/// The high 64 bits of `a * b`, truncated.
+fn high_product(a: u64, b: u64) -> u64 {
+    let (a0, a1) = (a & 0xFFFF_FFFF, a >> 32);
+    let (b0, b1) = (b & 0xFFFF_FFFF, b >> 32);
+    let low = a0 * b0;
+    let mid_a = a0 * b1 + (low >> 32);
+    let mid_b = a1 * b0;
+    (mid_a >> 32)
+        + (mid_b >> 32)
+        + (((mid_a & 0xFFFF_FFFF) + (mid_b & 0xFFFF_FFFF)) >> 32)
+        + a1 * b1
 }
 
 fn next_byte(rng: &mut SamplingRng) -> u8 {
@@ -341,12 +404,46 @@ fn next_u64(rng: &mut SamplingRng) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::sign_raw;
+    use super::{expm_p63, high_product, sign_raw};
+    use crate::common::rx::mul_ufrac_ufrac;
     use crate::common::sampler::SamplingRng;
 
     #[test]
     fn malformed_dimensions_are_rejected() {
         let mut rng = SamplingRng::from_parts(&[b"fixed signer dimensions"]);
         assert!(sign_raw(&[], &[], &[], &[], &[], &[], 9, &mut rng).is_none());
+    }
+
+    #[test]
+    fn high_product_matches_the_rounding_free_reference() {
+        for (a, b) in [
+            (1u64 << 63, 1u64 << 63),
+            (u64::MAX, u64::MAX),
+            (0, u64::MAX),
+            (12_345_678_901_234_567, 9_876_543_210_987_654),
+        ] {
+            let expected = ((u128::from(a) * u128::from(b)) >> 64) as u64;
+            assert_eq!(high_product(a, b), expected, "{a} * {b}");
+        }
+        // The rounding variant differs from truncation by at most one.
+        let rounded = mul_ufrac_ufrac(u64::MAX, u64::MAX);
+        assert!(rounded.wrapping_sub(high_product(u64::MAX, u64::MAX)) <= 1);
+    }
+
+    #[test]
+    fn exp_approximation_tracks_the_real_exponential() {
+        // ccs = 1 - 2^-64, the largest representable value below one.
+        let ccs = u64::MAX;
+        for steps in 0..8u32 {
+            // x = steps * log(2) / 8, inside the required [0, log(2)) range.
+            let x = ((steps as f64) * core::f64::consts::LN_2 / 8.0 * 18_446_744_073_709_551_616.0)
+                as u64;
+            let got = expm_p63(x, ccs) as f64 / 9_223_372_036_854_775_808.0;
+            let expected = (-(x as f64) / 18_446_744_073_709_551_616.0).exp();
+            assert!(
+                (got - expected).abs() < 1e-14,
+                "exp(-{x}): {got} vs {expected}"
+            );
+        }
     }
 }

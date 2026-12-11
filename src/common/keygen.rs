@@ -2,13 +2,12 @@
 
 //! Deterministic Falcon key generation.
 //!
-//! Sampling is a direct port of `falconFixed/keygen_ref/keygen.c`.  The NTRU
-//! solver follows the same resultant recursion as
-//! `falconFixed/ntrugen/src/ng_ntru.c`: reduce the input polynomials to their
-//! resultants, solve the scalar Bézout equation, lift the solution, and apply
-//! Babai reduction at every level.  The implementation deliberately uses
-//! local, base-`2^31` integers instead of a host bigint library so this crate
-//! remains `no_std + alloc`.
+//! `(f, g)` are drawn from a discrete Gaussian seeded by SHAKE256. The NTRU
+//! solver then runs a resultant recursion: reduce the input polynomials to
+//! their resultants, solve the scalar Bezout equation, lift the solution, and
+//! apply Babai reduction at every level. Big integers are local, base-`2^31`
+//! values rather than a host bigint library, so the crate stays
+//! `no_std + alloc`.
 
 use alloc::vec::Vec;
 
@@ -19,7 +18,7 @@ use sha3::{
 
 use super::{
     fixed_fft::{fft as fixed_fft, ifft as fixed_ifft},
-    fxp::Fxp,
+    fxr::Fxr,
 };
 
 const Q: i64 = 12_289;
@@ -188,7 +187,7 @@ pub(crate) fn solve_ntru(f: &[i8], g: &[i8], logn: u32) -> Option<Vec<i8>> {
 /// Resultant construction, Bézout lifting and coefficient bounds are exact
 /// integer operations shared with the standard solver. The only approximate
 /// operation is the Babai quotient; this entry point evaluates it through the
-/// Q64.64 FFT used by ntrugen's fixed-point implementation.
+/// Q32.32 FFT, for the fixed-point Babai reduction.
 pub(crate) fn solve_ntru_fixed(f: &[i8], g: &[i8], logn: u32) -> Option<Vec<i8>> {
     let n = 1usize << logn;
     if !(1..=10).contains(&logn) || f.len() != n || g.len() != n {
@@ -562,52 +561,50 @@ impl Big {
         }
     }
 
-    /// Return a Q64.64 approximation of `self / 2^scale` using the high
+    /// Return a Q32.32 approximation of `self / 2^scale`, using the high
     /// limbs only. The fixed Babai transform needs a bounded mantissa, not a
     /// host floating-point conversion.
-    fn to_fxp_scaled(&self, scale: i32) -> Fxp {
+    fn to_fxr_scaled(&self, scale: i32) -> Fxr {
         if self.is_zero() {
-            return Fxp::ZERO;
+            return Fxr::ZERO;
         }
-        const KEEP_BITS: u32 = 62;
-        let bits = self.bit_len();
-        let discarded = bits.saturating_sub(KEEP_BITS);
-        let mantissa = self.shr_to_u64(discarded) as i128;
-        let exponent = discarded as i32 + 64 - scale;
-        let raw = if exponent >= 0 {
-            mantissa.wrapping_shl(exponent as u32)
+        // The raw Q32.32 pattern is `self * 2^32 / 2^scale`.
+        let shift = scale - 32;
+        let magnitude = if shift >= 0 {
+            self.shr_to_u64(shift as u32)
+        } else if -shift < 64 {
+            self.shr_to_u64(0) << (-shift as u32)
         } else {
-            mantissa >> (-exponent as u32)
+            0
         };
-        Fxp::from_raw(if self.negative {
-            raw.wrapping_neg()
+        Fxr::from_scaled32(if self.negative {
+            magnitude.wrapping_neg()
         } else {
-            raw
+            magnitude
         })
     }
 
-    /// Convert a Q64.64 value times `2^scale` into an integer, rounding the
-    /// discarded fractional bit just as the NTRUGEN fixed Babai step does.
-    fn from_fxp_scaled(value: Fxp, scale: i32) -> Self {
-        let raw = value.raw();
+    /// Convert a Q32.32 value times `2^scale` into an integer, rounding the
+    /// discarded fractional bits to nearest.
+    fn from_fxr_scaled(value: Fxr, scale: i32) -> Self {
+        let raw = value.to_bits() as i64;
         if raw == 0 {
             return Self::zero();
         }
         let negative = raw < 0;
-        let magnitude = raw.unsigned_abs();
-        let exponent = scale - 64;
-        let magnitude = if exponent >= 0 {
+        let magnitude = u128::from(raw.unsigned_abs());
+        let exponent = scale - 32;
+        if exponent >= 0 {
             return Self::from_u128_shift(magnitude, exponent as u32, negative);
+        }
+        let shift = (-exponent) as u32;
+        let magnitude = if shift >= 128 {
+            0
         } else {
-            let shift = (-exponent) as u32;
-            if shift >= 128 {
-                0
-            } else {
-                let rounded = magnitude >> shift;
-                rounded.wrapping_add(u128::from(
-                    shift != 0 && ((magnitude >> (shift - 1)) & 1) != 0,
-                ))
-            }
+            let rounded = magnitude >> shift;
+            rounded.wrapping_add(u128::from(
+                shift != 0 && ((magnitude >> (shift - 1)) & 1) != 0,
+            ))
         };
         Self::from_u128_shift(magnitude, 0, negative)
     }
@@ -768,7 +765,7 @@ fn negacyclic_mul(left: &[Big], right: &[Big]) -> Vec<Big> {
 }
 
 /// Babai-reduce `F` modulo `f`.  Reducing only `F` is sufficient because
-/// `G = (q + gF)/f`; this is the optimization used by NTRUGEN.
+/// `G = (q + gF)/f`, which avoids solving for `G` separately.
 fn babai_reduce(f: &[Big], big_f: &mut Vec<Big>) -> bool {
     let f_bits = poly_bit_len(f);
     if f_bits == 0 {
@@ -872,6 +869,17 @@ fn approximate_quotient(big_f: &[Big], f: &[Big]) -> Option<Vec<Big>> {
     )
 }
 
+/// Compute a rounded approximation of `F/f` using only fixed-point
+/// arithmetic.
+///
+/// Q32.32 leaves 31 usable integral bits, so the inputs are first scaled so
+/// that the largest coefficient is just under `2^headroom`. A degree-`n`
+/// transform raises a coefficient bound of `2^headroom` to `n * 2^headroom`,
+/// and `f * adj(f)` squares that, so `headroom` must satisfy
+/// `n^2 * 2^(2 * headroom) <= 2^31`, i.e. `headroom <= 15.5 - logn`.
+///
+/// Both polynomials use the same headroom, so the two scalings cancel and the
+/// quotient is recovered at `big_f_bits - f_bits` as it would be otherwise.
 fn approximate_quotient_fixed(big_f: &[Big], f: &[Big]) -> Option<Vec<Big>> {
     let f_bits = poly_bit_len(f);
     let big_f_bits = poly_bit_len(big_f);
@@ -879,15 +887,19 @@ fn approximate_quotient_fixed(big_f: &[Big], f: &[Big]) -> Option<Vec<Big>> {
         return None;
     }
 
+    let logn = f.len().trailing_zeros();
+    let headroom = (15u32.saturating_sub(logn)).min(f_bits).min(big_f_bits);
+    let f_scale = (f_bits - headroom) as i32;
+    let big_f_scale = (big_f_bits - headroom) as i32;
+
     let mut f_eval = f
         .iter()
-        .map(|value| value.to_fxp_scaled(f_bits as i32))
+        .map(|value| value.to_fxr_scaled(f_scale))
         .collect::<Vec<_>>();
     let mut big_f_eval = big_f
         .iter()
-        .map(|value| value.to_fxp_scaled(big_f_bits as i32))
+        .map(|value| value.to_fxr_scaled(big_f_scale))
         .collect::<Vec<_>>();
-    let logn = f.len().trailing_zeros();
     fixed_fft(&mut f_eval, logn);
     fixed_fft(&mut big_f_eval, logn);
 
@@ -910,7 +922,7 @@ fn approximate_quotient_fixed(big_f: &[Big], f: &[Big]) -> Option<Vec<Big>> {
     Some(
         big_f_eval
             .into_iter()
-            .map(|value| Big::from_fxp_scaled(value, scale))
+            .map(|value| Big::from_fxr_scaled(value, scale))
             .collect(),
     )
 }

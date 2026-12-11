@@ -7,6 +7,7 @@ pub mod api;
 
 pub use api::{
     ArithmeticBackend, DomainSeparation, EncodedKeypair, FALCON_512_LOGN, FALCON_1024_LOGN,
-    FalconError, FnDsaSignature, KEYGEN_SEED_LEN, PreHashAlgorithm, SUPPORTED_LOGN,
-    derive_keygen_seed, falcon_private_key_size, falcon_public_key_size, verify,
+    FalconError, FnDsaSignature, KEYGEN_SEED_LEN, MU_SIZE, NONCE_LEN, PreHashAlgorithm,
+    SUPPORTED_LOGN, compute_mu, derive_keygen_seed, falcon_private_key_size,
+    falcon_public_key_size, falcon_signature_size, hashed_vrfy_key, verify,
 };

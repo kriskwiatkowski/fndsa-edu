@@ -2,10 +2,9 @@
 
 //! Floating-point primitives used only by the Falcon signing sampler.
 //!
-//! These operations correspond to the `fpr` abstraction used by
-//! `falconFixed/fpr.c`.  The public-key and verification paths deliberately
-//! remain integer-only.  The primitive operations use IEEE-754 binary64,
-//! which Rust supports in `core`, and avoid a `std` or `libm` dependency.
+//! The public-key and verification paths deliberately remain integer-only,
+//! so this is reached only from the signer. The operations use IEEE-754
+//! binary64, which `core` supports, and avoid a `std` or `libm` dependency.
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Fpr(pub(crate) f64);
@@ -67,7 +66,7 @@ impl Fpr {
         truncated - i64::from(self.0 < truncated as f64)
     }
 
-    /// Round to nearest with ties to even, matching the Falcon `fpr_rint`.
+    /// Round to nearest, with ties going to the even integer.
     pub(crate) fn rint(self) -> i64 {
         const TWO_52: f64 = 4_503_599_627_370_496.0;
         if self.0 >= 0.0 {

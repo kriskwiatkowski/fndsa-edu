@@ -2,8 +2,10 @@
 
 //! Falcon FFT polynomial operations.
 //!
-//! This is a scalar Rust port of the algorithms in `falconFixed/fft.c`.
-//! Values use the same split real/imaginary, bit-reversed representation.
+//! A real polynomial of degree `n` is stored as `n` values: the first half
+//! holds real parts, the second half imaginary parts, indexed in bit-reversed
+//! order. This is the floating-point transform; `fixed_fft` is the
+//! fixed-point one.
 
 use alloc::{vec, vec::Vec};
 

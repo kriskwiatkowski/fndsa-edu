@@ -1,22 +1,149 @@
 // SPDX-License-Identifier: MIT
 
-//! Q64.64 FFT polynomial operations for the fixed FN-DSA backend.
+//! Fixed-point FFT over polynomials modulo `X^n + 1`.
 //!
-//! The layout and butterflies follow `falconFixed/fft.c`; unlike the standard
-//! backend, every intermediate here is [`Fxp`] and no IEEE-754 operation is
-//! used. The primitive 2048th root is represented directly in Q64.64 and
-//! powers are generated with the same binary powering convention as Falcon's
-//! bit-reversed `fpr_gm_tab`.
+//! A real polynomial of degree `n = 2^logn` is stored as `n` coefficients: the
+//! first half holds the real parts of `f(zeta^(2i+1))` for the first `n/2`
+//! roots, the second half the imaginary parts. Because `f` is real, the
+//! remaining roots are conjugates and carry no extra information.
+//!
+//! The arithmetic is supplied by the [`Fixed`] trait, so the same transform
+//! runs over Q32.32 for key generation and over Q32.64 for signing. No
+//! IEEE-754 operation is involved on either path.
 
 use alloc::{vec, vec::Vec};
 
-use super::fxp::Fxp;
+use super::{fxr::Fxr, roots::root_scaled64, rx::Rx};
 
-// round(cos(pi / 1024) * 2^64), round(sin(pi / 1024) * 2^64)
-const ROOT_COS: Fxp = Fxp::from_raw(0xFFFF_B10B_10E8_0E95);
-const ROOT_SIN: Fxp = Fxp::from_raw(0x00C9_0FC5_F665_25D2);
+/// The fixed-point arithmetic an FFT needs.
+///
+/// Implementors differ in how many integral and fractional bits they keep;
+/// everything below is written so that neither choice leaks into the
+/// transform.
+pub(crate) trait Fixed: Copy + Default + PartialEq {
+    const ZERO: Self;
+    const ONE: Self;
 
-pub(crate) fn fft(values: &mut [Fxp], logn: u32) {
+    fn add(self, other: Self) -> Self;
+    fn sub(self, other: Self) -> Self;
+    fn neg(self) -> Self;
+    fn mul(self, other: Self) -> Self;
+    fn sqr(self) -> Self;
+    fn half(self) -> Self;
+    fn div2e(self, exponent: u32) -> Self;
+    fn mul2e(self, exponent: u32) -> Self;
+    fn div(self, divisor: Self) -> Option<Self>;
+
+    /// `exp(i * pi * rev10(index) / 1024)`, for `index` in `[0, 1024)`.
+    fn root(index: usize) -> (Self, Self);
+}
+
+/// `round(cos(..) * 2^32)` and `round(sin(..) * 2^32)` for every root, in
+/// bit-reversed order.
+static FXR_ROOTS: [(Fxr, Fxr); 1024] = {
+    let mut table = [(Fxr::ZERO, Fxr::ZERO); 1024];
+    let mut index = 0;
+    while index < 1024 {
+        let (cosine, sine) = root_scaled64(index);
+        table[index] = (
+            Fxr::from_bits((((cosine + (1 << 31)) >> 32) as i64) as u64),
+            Fxr::from_bits((((sine + (1 << 31)) >> 32) as i64) as u64),
+        );
+        index += 1;
+    }
+    table
+};
+
+/// `round(cos(..) * 2^64)` and `round(sin(..) * 2^64)` for every root, in
+/// bit-reversed order.
+static RX_ROOTS: [(Rx, Rx); 1024] = {
+    let mut table = [(Rx::ZERO, Rx::ZERO); 1024];
+    let mut index = 0;
+    while index < 1024 {
+        let (cosine, sine) = root_scaled64(index);
+        table[index] = (limbs_of(cosine), limbs_of(sine));
+        index += 1;
+    }
+    table
+};
+
+const fn limbs_of(value: i128) -> Rx {
+    Rx::from_limbs([value as u32, (value >> 32) as u32, (value >> 64) as u32])
+}
+
+impl Fixed for Fxr {
+    const ZERO: Self = Fxr::ZERO;
+    const ONE: Self = Fxr::ONE;
+
+    fn add(self, other: Self) -> Self {
+        Fxr::add(self, other)
+    }
+    fn sub(self, other: Self) -> Self {
+        Fxr::sub(self, other)
+    }
+    fn neg(self) -> Self {
+        Fxr::neg(self)
+    }
+    fn mul(self, other: Self) -> Self {
+        Fxr::mul(self, other)
+    }
+    fn sqr(self) -> Self {
+        Fxr::sqr(self)
+    }
+    fn half(self) -> Self {
+        Fxr::half(self)
+    }
+    fn div2e(self, exponent: u32) -> Self {
+        Fxr::div2e(self, exponent)
+    }
+    fn mul2e(self, exponent: u32) -> Self {
+        Fxr::mul2e(self, exponent)
+    }
+    fn div(self, divisor: Self) -> Option<Self> {
+        Fxr::div(self, divisor)
+    }
+    fn root(index: usize) -> (Self, Self) {
+        FXR_ROOTS[index]
+    }
+}
+
+impl Fixed for Rx {
+    const ZERO: Self = Rx::ZERO;
+    const ONE: Self = Rx::ONE;
+
+    fn add(self, other: Self) -> Self {
+        Rx::add(self, other)
+    }
+    fn sub(self, other: Self) -> Self {
+        Rx::sub(self, other)
+    }
+    fn neg(self) -> Self {
+        Rx::neg(self)
+    }
+    fn mul(self, other: Self) -> Self {
+        Rx::mul(self, other)
+    }
+    fn sqr(self) -> Self {
+        Rx::sqr(self)
+    }
+    fn half(self) -> Self {
+        Rx::half(self)
+    }
+    fn div2e(self, exponent: u32) -> Self {
+        Rx::div2e(self, exponent)
+    }
+    fn mul2e(self, exponent: u32) -> Self {
+        Rx::mul2e(self, exponent)
+    }
+    fn div(self, divisor: Self) -> Option<Self> {
+        Rx::div(self, divisor)
+    }
+    fn root(index: usize) -> (Self, Self) {
+        RX_ROOTS[index]
+    }
+}
+
+pub(crate) fn fft<T: Fixed>(values: &mut [T], logn: u32) {
     let n = 1usize << logn;
     debug_assert_eq!(values.len(), n);
     let hn = n >> 1;
@@ -26,7 +153,7 @@ pub(crate) fn fft(values: &mut [Fxp], logn: u32) {
         let ht = t >> 1;
         let hm = m >> 1;
         for i1 in 0..hm {
-            let (sre, sim) = gm(logn, m + i1);
+            let (sre, sim) = T::root(m + i1);
             let j1 = i1 * t;
             for j in j1..j1 + ht {
                 let (yre, yim) = cmul(values[j + ht], values[j + ht + hn], sre, sim);
@@ -43,7 +170,7 @@ pub(crate) fn fft(values: &mut [Fxp], logn: u32) {
     }
 }
 
-pub(crate) fn ifft(values: &mut [Fxp], logn: u32) {
+pub(crate) fn ifft<T: Fixed>(values: &mut [T], logn: u32) {
     let n = 1usize << logn;
     debug_assert_eq!(values.len(), n);
     if logn == 0 {
@@ -56,7 +183,7 @@ pub(crate) fn ifft(values: &mut [Fxp], logn: u32) {
         let hm = m >> 1;
         let dt = t << 1;
         for (i1, j1) in (0..hn).step_by(dt).enumerate() {
-            let (sre, sim) = gm(logn, hm + i1);
+            let (sre, sim) = T::root(hm + i1);
             for j in j1..j1 + t {
                 let xre = values[j];
                 let xim = values[j + hn];
@@ -73,29 +200,29 @@ pub(crate) fn ifft(values: &mut [Fxp], logn: u32) {
         m = hm;
     }
     for value in values {
-        *value = value.div_pow2(logn - 1);
+        *value = value.div2e(logn - 1);
     }
 }
 
-pub(crate) fn poly_add(left: &mut [Fxp], right: &[Fxp]) {
+pub(crate) fn poly_add<T: Fixed>(left: &mut [T], right: &[T]) {
     for (left, right) in left.iter_mut().zip(right) {
         *left = left.add(*right);
     }
 }
 
-pub(crate) fn poly_sub(left: &mut [Fxp], right: &[Fxp]) {
+pub(crate) fn poly_sub<T: Fixed>(left: &mut [T], right: &[T]) {
     for (left, right) in left.iter_mut().zip(right) {
         *left = left.sub(*right);
     }
 }
 
-pub(crate) fn poly_neg(values: &mut [Fxp]) {
+pub(crate) fn poly_neg<T: Fixed>(values: &mut [T]) {
     for value in values {
         *value = value.neg();
     }
 }
 
-pub(crate) fn poly_mul_fft(left: &mut [Fxp], right: &[Fxp], logn: u32) {
+pub(crate) fn poly_mul_fft<T: Fixed>(left: &mut [T], right: &[T], logn: u32) {
     let hn = left.len() >> 1;
     debug_assert_eq!(left.len(), 1usize << logn);
     for u in 0..hn {
@@ -105,7 +232,7 @@ pub(crate) fn poly_mul_fft(left: &mut [Fxp], right: &[Fxp], logn: u32) {
     }
 }
 
-pub(crate) fn poly_muladj_fft(left: &mut [Fxp], right: &[Fxp], logn: u32) {
+pub(crate) fn poly_muladj_fft<T: Fixed>(left: &mut [T], right: &[T], logn: u32) {
     let hn = left.len() >> 1;
     debug_assert_eq!(left.len(), 1usize << logn);
     for u in 0..hn {
@@ -115,25 +242,46 @@ pub(crate) fn poly_muladj_fft(left: &mut [Fxp], right: &[Fxp], logn: u32) {
     }
 }
 
-pub(crate) fn poly_mulselfadj_fft(values: &mut [Fxp], logn: u32) {
+pub(crate) fn poly_mulselfadj_fft<T: Fixed>(values: &mut [T], logn: u32) {
     let hn = values.len() >> 1;
     debug_assert_eq!(values.len(), 1usize << logn);
     for u in 0..hn {
         values[u] = values[u].sqr().add(values[u + hn].sqr());
-        values[u + hn] = Fxp::ZERO;
+        values[u + hn] = T::ZERO;
     }
 }
 
-pub(crate) fn poly_mulconst(values: &mut [Fxp], value: Fxp) {
+pub(crate) fn poly_mulconst<T: Fixed>(values: &mut [T], value: T) {
     for coefficient in values {
         *coefficient = coefficient.mul(value);
     }
 }
 
-pub(crate) fn poly_ldl_fft(g00: &[Fxp], g01: &mut [Fxp], g11: &mut [Fxp], logn: u32) -> Option<()> {
+/// LDL decomposition of the Gram matrix `[[g00, adj(g01)], [g01, g11]]`.
+///
+/// On return `g01` holds the multiplier `L10` and `g11` the remaining
+/// diagonal term; `g00` is unchanged.
+///
+/// `g00` is self-adjoint at every level of the tree, so its FFT coefficients
+/// are real and the division below is by a real value. A full complex
+/// division would instead form `g00 * adj(g00)` as the denominator, and the
+/// square of a Gram coefficient does not fit in 31 integral bits.
+///
+/// Only the top-level `g00` is exactly real; deeper levels descend from the
+/// `g11` that this function writes, whose imaginary part cancels only up to
+/// rounding. Discarding that residue costs a relative error of the order of
+/// the arithmetic's own resolution.
+pub(crate) fn poly_ldl_fft<T: Fixed>(
+    g00: &[T],
+    g01: &mut [T],
+    g11: &mut [T],
+    logn: u32,
+) -> Option<()> {
     let hn = (1usize << logn) >> 1;
     for u in 0..hn {
-        let (mure, muim) = cdiv(g01[u], g01[u + hn], g00[u], g00[u + hn])?;
+        let divisor = g00[u];
+        let mure = g01[u].div(divisor)?;
+        let muim = g01[u + hn].div(divisor)?;
         let (pre, pim) = cmul(mure, muim, g01[u], g01[u + hn].neg());
         g11[u] = g11[u].sub(pre);
         g11[u + hn] = g11[u + hn].sub(pim);
@@ -143,12 +291,12 @@ pub(crate) fn poly_ldl_fft(g00: &[Fxp], g01: &mut [Fxp], g11: &mut [Fxp], logn: 
     Some(())
 }
 
-pub(crate) fn poly_split_fft(values: &[Fxp], logn: u32) -> (Vec<Fxp>, Vec<Fxp>) {
+pub(crate) fn poly_split_fft<T: Fixed>(values: &[T], logn: u32) -> (Vec<T>, Vec<T>) {
     let n = 1usize << logn;
     let hn = n >> 1;
     let qn = hn >> 1;
-    let mut left = vec![Fxp::ZERO; hn];
-    let mut right = vec![Fxp::ZERO; hn];
+    let mut left = vec![T::ZERO; hn];
+    let mut right = vec![T::ZERO; hn];
     left[0] = values[0];
     right[0] = values[hn];
     for u in 0..qn {
@@ -158,7 +306,7 @@ pub(crate) fn poly_split_fft(values: &[Fxp], logn: u32) -> (Vec<Fxp>, Vec<Fxp>) 
         let bim = values[(u << 1) + 1 + hn];
         left[u] = are.add(bre).half();
         left[u + qn] = aim.add(bim).half();
-        let (sre, sim) = gm(logn, u + hn);
+        let (sre, sim) = T::root(u + hn);
         let (re, im) = cmul(are.sub(bre), aim.sub(bim), sre, sim.neg());
         right[u] = re.half();
         right[u + qn] = im.half();
@@ -166,15 +314,15 @@ pub(crate) fn poly_split_fft(values: &[Fxp], logn: u32) -> (Vec<Fxp>, Vec<Fxp>) 
     (left, right)
 }
 
-pub(crate) fn poly_merge_fft(left: &[Fxp], right: &[Fxp], logn: u32) -> Vec<Fxp> {
+pub(crate) fn poly_merge_fft<T: Fixed>(left: &[T], right: &[T], logn: u32) -> Vec<T> {
     let n = 1usize << logn;
     let hn = n >> 1;
     let qn = hn >> 1;
-    let mut values = vec![Fxp::ZERO; n];
+    let mut values = vec![T::ZERO; n];
     values[0] = left[0];
     values[hn] = right[0];
     for u in 0..qn {
-        let (sre, sim) = gm(logn, u + hn);
+        let (sre, sim) = T::root(u + hn);
         let (bre, bim) = cmul(right[u], right[u + qn], sre, sim);
         let are = left[u];
         let aim = left[u + qn];
@@ -186,12 +334,12 @@ pub(crate) fn poly_merge_fft(left: &[Fxp], right: &[Fxp], logn: u32) -> Vec<Fxp>
     values
 }
 
-pub(crate) fn invnorm_fft(left: &[Fxp], right: &[Fxp], exponent: u32) -> Option<Vec<Fxp>> {
+pub(crate) fn invnorm_fft<T: Fixed>(left: &[T], right: &[T], exponent: u32) -> Option<Vec<T>> {
     if left.len() != right.len() || left.len() < 2 {
         return None;
     }
     let hn = left.len() >> 1;
-    let numerator = Fxp::ONE.shl(exponent);
+    let numerator = T::ONE.mul2e(exponent);
     let mut output = Vec::with_capacity(hn);
     for u in 0..hn {
         let denominator = left[u]
@@ -204,7 +352,7 @@ pub(crate) fn invnorm_fft(left: &[Fxp], right: &[Fxp], exponent: u32) -> Option<
     Some(output)
 }
 
-pub(crate) fn mul_autoadj_fft(values: &mut [Fxp], real: &[Fxp], logn: u32) {
+pub(crate) fn mul_autoadj_fft<T: Fixed>(values: &mut [T], real: &[T], logn: u32) {
     let hn = (1usize << logn) >> 1;
     for u in 0..hn {
         values[u] = values[u].mul(real[u]);
@@ -212,12 +360,12 @@ pub(crate) fn mul_autoadj_fft(values: &mut [Fxp], real: &[Fxp], logn: u32) {
     }
 }
 
-pub(crate) fn add_muladj_fft(
-    out: &mut [Fxp],
-    big_f: &[Fxp],
-    big_g: &[Fxp],
-    f: &[Fxp],
-    g: &[Fxp],
+pub(crate) fn add_muladj_fft<T: Fixed>(
+    out: &mut [T],
+    big_f: &[T],
+    big_g: &[T],
+    f: &[T],
+    g: &[T],
     logn: u32,
 ) {
     let hn = (1usize << logn) >> 1;
@@ -229,83 +377,109 @@ pub(crate) fn add_muladj_fft(
     }
 }
 
-pub(crate) fn cmul(are: Fxp, aim: Fxp, bre: Fxp, bim: Fxp) -> (Fxp, Fxp) {
-    let re = are.mul(bre).sub(aim.mul(bim));
-    let im = are
-        .add(aim)
-        .mul(bre.add(bim))
-        .sub(are.mul(bre).add(aim.mul(bim)));
-    (re, im)
-}
-
-pub(crate) fn cdiv(are: Fxp, aim: Fxp, bre: Fxp, bim: Fxp) -> Option<(Fxp, Fxp)> {
-    let denominator = bre.sqr().add(bim.sqr());
-    Some((
-        are.mul(bre).add(aim.mul(bim)).div(denominator)?,
-        aim.mul(bre).sub(are.mul(bim)).div(denominator)?,
-    ))
-}
-
-fn gm(logn: u32, index: usize) -> (Fxp, Fxp) {
-    let exponent = bit_reverse(index, logn) << (10 - logn);
-    root_power(exponent)
-}
-
-fn bit_reverse(mut value: usize, bits: u32) -> usize {
-    let mut reversed = 0usize;
-    for _ in 0..bits {
-        reversed = (reversed << 1) | (value & 1);
-        value >>= 1;
-    }
-    reversed
-}
-
-fn root_power(mut exponent: usize) -> (Fxp, Fxp) {
-    let mut result = (Fxp::ONE, Fxp::ZERO);
-    let mut base = (ROOT_COS, ROOT_SIN);
-    while exponent != 0 {
-        if exponent & 1 != 0 {
-            result = cmul(result.0, result.1, base.0, base.1);
-        }
-        base = cmul(base.0, base.1, base.0, base.1);
-        exponent >>= 1;
-    }
-    result
+/// Complex multiplication, using three real multiplications:
+///
+/// ```text
+///     z0 = a_re * b_re
+///     z1 = a_im * b_im
+///     z2 = (a_re + a_im) * (b_re + b_im)
+///     result = (z0 - z1) + i * (z2 - (z0 + z1))
+/// ```
+///
+/// Because the arithmetic is approximate, the imaginary part is not
+/// necessarily identical to `a_re * b_im + a_im * b_re`.
+pub(crate) fn cmul<T: Fixed>(are: T, aim: T, bre: T, bim: T) -> (T, T) {
+    let z0 = are.mul(bre);
+    let z1 = aim.mul(bim);
+    let z2 = are.add(aim).mul(bre.add(bim));
+    (z0.sub(z1), z2.sub(z0.add(z1)))
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
 
-    use super::{fft, ifft, poly_merge_fft, poly_split_fft};
-    use crate::common::fxp::Fxp;
+    use super::{Fixed, fft, ifft, poly_merge_fft, poly_split_fft};
+    use crate::common::{fxr::Fxr, rx::Rx};
+
+    /// The first few roots have exact closed forms, which pins both the table
+    /// ordering and its scaling.
+    #[test]
+    fn root_table_starts_at_one_then_turns_by_a_quarter_and_an_eighth() {
+        assert_eq!(<Fxr as Fixed>::root(0), (Fxr::ONE, Fxr::ZERO));
+        assert_eq!(<Fxr as Fixed>::root(1), (Fxr::ZERO, Fxr::ONE));
+        assert_eq!(<Rx as Fixed>::root(0), (Rx::ONE, Rx::ZERO));
+        assert_eq!(<Rx as Fixed>::root(1), (Rx::ZERO, Rx::ONE));
+
+        // cos(pi/4) = sin(pi/4) = 1/sqrt(2).
+        let (cosine, sine) = <Fxr as Fixed>::root(2);
+        assert_eq!(cosine.to_bits(), 3_037_000_500);
+        assert_eq!(sine.to_bits(), 3_037_000_500);
+        // The third root is the second one turned by a quarter.
+        let (cosine, sine) = <Fxr as Fixed>::root(3);
+        assert_eq!(cosine, Fxr::from_bits(3_037_000_500).neg());
+        assert_eq!(sine.to_bits(), 3_037_000_500);
+    }
+
+    /// Both tables describe the same angles, so rounding the wider one must
+    /// reproduce the narrower one exactly.
+    #[test]
+    fn the_two_root_tables_agree_after_rounding() {
+        for index in 0..1024 {
+            let (wide_cos, wide_sin) = <Rx as Fixed>::root(index);
+            let (narrow_cos, narrow_sin) = <Fxr as Fixed>::root(index);
+            for (wide, narrow) in [(wide_cos, narrow_cos), (wide_sin, narrow_sin)] {
+                let rounded = ((i64::from(wide.floor()) << 32)
+                    + ((wide.ufrac() >> 32) as i64)
+                    + ((wide.ufrac() >> 31) & 1) as i64) as u64;
+                assert_eq!(rounded, narrow.to_bits(), "root {index}");
+            }
+        }
+    }
 
     #[test]
-    fn fixed_fft_round_trip_preserves_integer_coefficients() {
+    fn q32_32_round_trip_preserves_integer_coefficients() {
         let mut values = (0..512)
-            .map(|value| Fxp::from_i64(value - 256))
+            .map(|value| Fxr::from_i32(value - 256))
             .collect::<Vec<_>>();
         let expected = values.clone();
         fft(&mut values, 9);
         ifft(&mut values, 9);
-        assert_eq!(
-            values.iter().map(|value| value.rint()).collect::<Vec<_>>(),
-            expected
-                .iter()
-                .map(|value| value.rint())
-                .collect::<Vec<_>>()
-        );
+        for (actual, expected) in values.iter().zip(&expected) {
+            assert_eq!(actual.round(), expected.round());
+        }
     }
 
     #[test]
-    fn fixed_split_merge_is_an_identity_at_q64_precision() {
+    fn q32_64_round_trip_preserves_integer_coefficients() {
         let mut values = (0..512)
-            .map(|value| Fxp::from_i64(value - 256))
+            .map(|value| Rx::from_i32(value - 256))
             .collect::<Vec<_>>();
+        let expected = values.clone();
         fft(&mut values, 9);
-        let (left, right) = poly_split_fft(&values, 9);
-        let merged = poly_merge_fft(&left, &right, 9);
-        for (actual, expected) in merged.iter().zip(values) {
+        ifft(&mut values, 9);
+        for (actual, expected) in values.iter().zip(&expected) {
+            assert_eq!(actual.rint(), expected.rint());
+        }
+    }
+
+    #[test]
+    fn split_then_merge_is_an_identity_in_both_formats() {
+        let mut narrow = (0..512)
+            .map(|value| Fxr::from_i32(value - 256))
+            .collect::<Vec<_>>();
+        fft(&mut narrow, 9);
+        let (left, right) = poly_split_fft(&narrow, 9);
+        for (actual, expected) in poly_merge_fft(&left, &right, 9).iter().zip(&narrow) {
+            assert_eq!(actual.round(), expected.round());
+        }
+
+        let mut wide = (0..512)
+            .map(|value| Rx::from_i32(value - 256))
+            .collect::<Vec<_>>();
+        fft(&mut wide, 9);
+        let (left, right) = poly_split_fft(&wide, 9);
+        for (actual, expected) in poly_merge_fft(&left, &right, 9).iter().zip(&wide) {
             assert_eq!(actual.rint(), expected.rint());
         }
     }

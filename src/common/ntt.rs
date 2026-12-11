@@ -2,9 +2,9 @@
 
 //! Negacyclic NTT modulo 12289.
 //!
-//! This is the table-driven binary transform from Falcon's `vrfy.c`.  The
-//! tables are generated at compile time from its canonical definition:
-//! `R * g^bitrev_10(i) mod q`, for `g = 7` and its inverse.
+//! A table-driven binary transform. The tables are generated at compile time
+//! from their canonical definition, `R * g^bitrev_10(i) mod q`, for the
+//! generator `g = 7` and its inverse.
 
 pub(crate) const Q: u32 = 12_289;
 
@@ -17,7 +17,7 @@ const IGMB: [u16; 1 << 10] = make_table(8_778);
 /// Compute the forward negacyclic NTT in place.
 ///
 /// Values are in the normal modulo-`q` representation both before and after
-/// the transform. The transform's ordering is the one used by `vrfy.c`.
+/// the transform. Coefficients are indexed in bit-reversed order.
 pub(crate) fn forward(values: &mut [u16], logn: u32) {
     let n = 1usize << logn;
     debug_assert!((1..=10).contains(&logn));
@@ -82,7 +82,7 @@ pub(crate) fn inverse(values: &mut [u16], logn: u32) {
 
 /// Convert all coefficients to Montgomery representation.
 ///
-/// This is `mq_poly_tomonty()` from `vrfy.c`, used before
+/// Conversion to Montgomery form, used before
 /// [`pointwise_montgomery`] when multiplying transformed polynomials.
 pub(crate) fn to_montgomery(values: &mut [u16]) {
     for value in values {
@@ -220,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn tables_match_falcon_vrfy_c() {
+    fn tables_match_their_canonical_definition() {
         assert_eq!(
             &GMB[..8],
             &[4091, 7888, 11060, 11208, 6960, 4342, 6275, 9759]

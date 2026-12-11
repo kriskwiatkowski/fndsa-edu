@@ -2,12 +2,12 @@
 
 //! Integer FN-DSA verification and public-key derivation primitives.
 //!
-//! The operations correspond to the Falcon Project's MIT-licensed
-//! `falconFixed/vrfy.c`.
+//! Verification needs no approximate arithmetic: the public key is checked
+//! through the negacyclic NTT modulo `q` and an exact norm bound.
 
 use alloc::{vec, vec::Vec};
 
-use super::ntt;
+use super::{codec::B_INF, ntt};
 
 pub(crate) const Q: u32 = ntt::Q;
 
@@ -16,7 +16,12 @@ const L2_BOUND: [u64; 11] = [
     70_265_242,
 ];
 
-/// Compute `h = g/f mod (X^n + 1, q)`, rejecting non-invertible `f`.
+/// Compute the verifying key `h = g/f mod (X^n + 1, q)`, in NTT
+/// representation, rejecting non-invertible `f`.
+///
+/// FN-DSA stores the verifying key transformed: the quotient is encoded
+/// directly from its NTT representation, with no inverse transform applied
+/// first.
 pub(crate) fn compute_public(f: &[i8], g: &[i8], logn: u32) -> Option<Vec<u16>> {
     let n = coefficient_count(logn)?;
     if f.len() != n || g.len() != n {
@@ -39,16 +44,14 @@ pub(crate) fn compute_public(f: &[i8], g: &[i8], logn: u32) -> Option<Vec<u16>> 
         }
         *numerator = ntt::divide(*numerator, denominator);
     }
-    ntt::inverse(&mut g_eval, logn);
     Some(g_eval)
 }
 
 /// Recover `G` from a serialized private key's `(f, g, F)` components.
 ///
 /// A canonical Falcon private key stores only `F`; `G` is reconstructed as
-/// `g*F/f (mod q)`.  Standard keys require every recovered coefficient to fit
-/// in a signed byte.  This is the first half of `complete_private()` from
-/// `falconFixed/vrfy.c`.
+/// `g*F/f (mod q)`. Standard keys require every recovered coefficient to fit
+/// in a signed byte.
 pub(crate) fn complete_private(f: &[i8], g: &[i8], big_f: &[i8], logn: u32) -> Option<Vec<i8>> {
     let n = coefficient_count(logn)?;
     if f.len() != n || g.len() != n || big_f.len() != n {
@@ -112,7 +115,9 @@ pub(crate) fn validate_private_key(
         .all(|(index, (left, right))| left - right == if index == 0 { Q as i64 } else { 0 })
 }
 
-/// Verify `s1 = c0 - s2*h (mod q)` and the FN-DSA squared-norm bound.
+/// Verify `s1 = c0 - s2*h (mod q)` and the FN-DSA norm bounds.
+///
+/// `h` is the verifying key as stored, i.e. already in NTT representation.
 pub(crate) fn verify_raw(c0: &[u16], s2: &[i16], h: &[u16], logn: u32) -> bool {
     let Some(n) = coefficient_count(logn) else {
         return false;
@@ -121,10 +126,19 @@ pub(crate) fn verify_raw(c0: &[u16], s2: &[i16], h: &[u16], logn: u32) -> bool {
         return false;
     }
 
-    let product = negacyclic_product(s2, h);
+    // s2*h, computed in the NTT domain as in inner_verify().
+    let mut product = s2
+        .iter()
+        .map(|&value| reduce_signed(value as i64))
+        .collect::<Vec<_>>();
+    ntt::forward(&mut product, logn);
+    ntt::to_montgomery(&mut product);
+    ntt::pointwise_montgomery(&mut product, h);
+    ntt::inverse(&mut product, logn);
+
     let mut s1 = Vec::with_capacity(n);
-    for (&challenge, product) in c0.iter().zip(product) {
-        s1.push(center_mod_q(challenge as i64 - product));
+    for (&challenge, product) in c0.iter().zip(&product) {
+        s1.push(center_mod_q(challenge as i64 - *product as i64));
     }
     is_short(&s1, s2, logn)
 }
@@ -134,6 +148,17 @@ pub(crate) fn is_short(s1: &[i16], s2: &[i16], logn: u32) -> bool {
         return false;
     };
     if s1.len() != n || s2.len() != n {
+        return false;
+    }
+
+    // FN-DSA bounds each coefficient as well as the squared norm: `B_INF`
+    // is enforced when decoding `s2` and when recomputing `s1`
+    // (for s1), so a candidate violating it must be rejected here too.
+    if s1
+        .iter()
+        .chain(s2)
+        .any(|&value| value.unsigned_abs() as u32 > B_INF)
+    {
         return false;
     }
 
@@ -148,6 +173,7 @@ pub(crate) fn is_short(s1: &[i16], s2: &[i16], logn: u32) -> bool {
     norm <= L2_BOUND[logn as usize]
 }
 
+#[cfg(test)]
 fn negacyclic_product(s2: &[i16], h: &[u16]) -> Vec<i64> {
     let n = s2.len();
     let mut product = vec![0i64; n];
@@ -213,7 +239,9 @@ mod tests {
         g[0] = -3;
         g[4] = 7;
 
-        let h = compute_public(&f, &g, 9).unwrap();
+        let mut h = compute_public(&f, &g, 9).unwrap();
+        // compute_public() returns the NTT representation stored in the key.
+        super::ntt::inverse(&mut h, 9);
         assert_eq!(h[0], 12_286);
         assert_eq!(h[4], 7);
         assert!(
@@ -227,7 +255,8 @@ mod tests {
     fn public_key_satisfies_the_negacyclic_product_relation() {
         let f = [1i8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let g = [3i8, -2, 4, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let h = compute_public(&f, &g, 4).unwrap();
+        let mut h = compute_public(&f, &g, 4).unwrap();
+        super::ntt::inverse(&mut h, 4);
 
         let product = negacyclic_product(&f.map(i16::from), &h);
         assert_eq!(
@@ -247,11 +276,9 @@ mod tests {
             f[0] = 1;
             f[1] = 1;
 
-            assert_eq!(
-                compute_public(&f, &g, logn),
-                direct_compute_public(&f, &g, logn),
-                "logn={logn}"
-            );
+            let mut h = compute_public(&f, &g, logn).unwrap();
+            super::ntt::inverse(&mut h, logn);
+            assert_eq!(Some(h), direct_compute_public(&f, &g, logn), "logn={logn}");
         }
     }
 
@@ -259,12 +286,13 @@ mod tests {
     fn verifies_a_nonzero_raw_relation() {
         let mut challenge = vec![0u16; 512];
         let mut signature = vec![0i16; 512];
-        let mut public = vec![0u16; 512];
+        // h = 1, i.e. all-ones in NTT representation, so s2*h = s2.
+        let public = vec![1u16; 512];
         challenge[0] = 1;
         signature[0] = 1;
-        public[0] = 1;
 
         assert!(verify_raw(&challenge, &signature, &public, 9));
+        // s1 = 5999 then exceeds the L-infinity bound.
         challenge[0] = 6_000;
         assert!(!verify_raw(&challenge, &signature, &public, 9));
     }

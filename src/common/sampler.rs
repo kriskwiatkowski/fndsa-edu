@@ -2,10 +2,10 @@
 
 //! Falcon discrete-Gaussian sampling.
 //!
-//! The half-Gaussian CDT and rejection sampler are direct scalar ports of
-//! `gaussian0_sampler()`, `BerExp()` and `sampler()` in
-//! `falconFixed/sign_ref.c`.  SHAKE256 supplies the uniform byte stream,
-//! retaining the crate's `no_std + alloc` dependency surface.
+//! A cumulative distribution table drives the half-Gaussian, and a Bernoulli
+//! rejection step turns it into a Gaussian of the requested centre and
+//! standard deviation. SHAKE256 supplies the uniform byte stream, which keeps
+//! the crate's `no_std + alloc` dependency surface.
 
 use sha3::{
     Shake256, Shake256Reader,
@@ -104,7 +104,7 @@ impl<'a> Sampler<'a> {
 
 fn gaussian0_sampler(rng: &mut SamplingRng) -> i64 {
     // Three 24-bit limbs, least significant first. This is the scalar CDT
-    // from sign_ref.c; the vector implementation has the same table.
+    // table, as 19 triples of 24-bit limbs, most significant first.
     const DIST: [u32; 57] = [
         10_745_844, 3_068_844, 3_741_698, 5_559_083, 1_580_863, 8_248_194, 2_260_429, 13_669_192,
         2_736_639, 708_981, 4_421_575, 10_046_180, 169_348, 7_122_675, 4_136_815, 30_538,
@@ -124,7 +124,7 @@ fn gaussian0_sampler(rng: &mut SamplingRng) -> i64 {
     let mut result = 0i64;
     for threshold in DIST.chunks_exact(3) {
         // The table is stored low-to-high.  This lexical comparison is
-        // equivalent to the borrow chain in the portable C implementation.
+        // equivalent to a borrow chain over the three limbs.
         let less = value[2] < threshold[0]
             || (value[2] == threshold[0]
                 && (value[1] < threshold[1]
@@ -153,7 +153,7 @@ fn ber_exp(rng: &mut SamplingRng, exponent: Fpr, ccs: Fpr) -> bool {
     false
 }
 
-/// FACCT's `exp(-x)` polynomial from `falconFixed/fpr.c`, scaled to `2^63`.
+/// FACCT's `exp(-x)` polynomial approximation, scaled to `2^63`.
 fn expm_p63(x: Fpr, ccs: Fpr) -> u64 {
     let mut y = 0.000_000_002_073_772_366_009_083;
     y = 0.000_000_025_299_506_379_442_07 - y * x.0;

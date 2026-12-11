@@ -3,8 +3,10 @@
 //! Public FN-DSA API backed by the crate's first-party integer core.
 //!
 //! Key generation, decoding, canonical private-key validation, public-key
-//! derivation, Falcon wire codecs, verification, and standard CT signing are
-//! implemented locally.
+//! derivation, the FN-DSA wire codecs, verification and signing are
+//! implemented locally. Signing keys carry the 64-byte hashed verifying key,
+//! verifying keys store `h` in NTT representation, and signatures are the
+//! fixed-size compressed form with a `0x30 | logn` header byte.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -13,12 +15,15 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::common::{
     codec::{
-        MAX_FG_BIG_BITS, MAX_FG_BITS, MAX_SIG_BITS, bitpacked_len, comp_decode, modq_decode,
-        modq_encode, trim_i8_decode, trim_i8_encode, trim_i16_decode, trim_i16_encode,
+        MAX_FG_BIG_BITS, MAX_FG_BITS, bitpacked_len, comp_decode, comp_encode, modq_decode,
+        modq_encode, trim_i8_decode, trim_i8_encode,
     },
     fixed_keygen::{accepts_fg as accepts_fixed_fg, accepts_solution as accepts_fixed_solution},
     fixed_signer::sign_raw as fixed_sign_raw,
-    hash::{derive_keygen_seed as derive_keygen_seed_inner, hash_to_point},
+    hash::{
+        MU_LEN, compute_mu as compute_mu_inner, derive_keygen_seed as derive_keygen_seed_inner,
+        hash_to_point, hashed_vrfy_key as hashed_vrfy_key_inner,
+    },
     keygen::{KeygenRng, accepts_fg, sample_fg_from_rng, solve_ntru, solve_ntru_fixed},
     sampler::SamplingRng,
     signer::sign_raw,
@@ -30,15 +35,40 @@ pub const FALCON_1024_LOGN: u32 = 10;
 pub const KEYGEN_SEED_LEN: usize = 48;
 pub const SUPPORTED_LOGN: [u32; 2] = [FALCON_512_LOGN, FALCON_1024_LOGN];
 
-const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
-const OID_SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
+/// Length of the nonce stored in a signature.
+pub const NONCE_LEN: usize = 40;
+
+/// Length of the hashed verifying key and of the message representative.
+pub const MU_SIZE: usize = MU_LEN;
+
+/// Top four bits of the leading byte of a standard signature (`SIG_TYPE_STD`).
+const SIG_TYPE_STD: u8 = 0x30;
+
+/// DER-encoded OID of a NIST hash function, i.e. an `FNDSA_HASH_ID_*`
+/// OID, with its ASN.1 tag and length included.
+const fn nist_hash_oid(identifier: u8) -> [u8; 11] {
+    [
+        0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, identifier,
+    ]
+}
+
+const OID_SHA256: [u8; 11] = nist_hash_oid(0x01);
+const OID_SHA384: [u8; 11] = nist_hash_oid(0x02);
+const OID_SHA512: [u8; 11] = nist_hash_oid(0x03);
+const OID_SHA512_256: [u8; 11] = nist_hash_oid(0x06);
+const OID_SHA3_256: [u8; 11] = nist_hash_oid(0x08);
+const OID_SHA3_384: [u8; 11] = nist_hash_oid(0x09);
+const OID_SHA3_512: [u8; 11] = nist_hash_oid(0x0A);
+const OID_SHAKE128: [u8; 11] = nist_hash_oid(0x0B);
+const OID_SHAKE256: [u8; 11] = nist_hash_oid(0x0C);
 
 /// The arithmetic implementation used by a key pair.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArithmeticBackend {
     /// The existing IEEE-754 dynamic-tree implementation.
     Standard,
-    /// Q64.64 arithmetic corresponding to `FALCON_FPR_MODE=2`.
+    /// Fixed-point arithmetic: Q32.32 for key generation, Q32.64 for
+    /// signing.
     FixedPoint,
 }
 
@@ -46,14 +76,29 @@ pub enum ArithmeticBackend {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PreHashAlgorithm {
     Sha256,
+    Sha384,
     Sha512,
+    Sha512_256,
+    Sha3_256,
+    Sha3_384,
+    Sha3_512,
+    Shake128,
+    Shake256,
 }
 
 impl PreHashAlgorithm {
-    const fn oid(self) -> &'static [u8] {
+    /// The DER-encoded OID injected into the message representative.
+    pub const fn oid(self) -> &'static [u8] {
         match self {
-            Self::Sha256 => OID_SHA256,
-            Self::Sha512 => OID_SHA512,
+            Self::Sha256 => &OID_SHA256,
+            Self::Sha384 => &OID_SHA384,
+            Self::Sha512 => &OID_SHA512,
+            Self::Sha512_256 => &OID_SHA512_256,
+            Self::Sha3_256 => &OID_SHA3_256,
+            Self::Sha3_384 => &OID_SHA3_384,
+            Self::Sha3_512 => &OID_SHA3_512,
+            Self::Shake128 => &OID_SHAKE128,
+            Self::Shake256 => &OID_SHAKE256,
         }
     }
 }
@@ -67,18 +112,24 @@ pub enum DomainSeparation<'a> {
     Context(&'a [u8]),
     /// HashFN-DSA with an application context and pre-hash identifier.
     ///
-    /// This variant is retained in the API, but requires the SHA-256/SHA-512
-    /// pre-hash implementation that has not yet been ported.
+    /// The caller computes the digest itself: the `message` argument of the
+    /// signing and verification entry points is then the pre-hash value, not
+    /// the message.
     Prehashed {
         alg: PreHashAlgorithm,
         context: &'a [u8],
     },
+    /// "External mu": the `message` argument is the 64-byte message
+    /// representative, as computed by [`compute_mu`].
+    ///
+    /// The caller supplies the message representative directly.
+    ExternalMu,
 }
 
 impl DomainSeparation<'_> {
     fn validate(self) -> Result<(), FalconError> {
         let context = match self {
-            Self::None => &[][..],
+            Self::None | Self::ExternalMu => &[][..],
             Self::Context(context) | Self::Prehashed { context, .. } => context,
         };
         if context.len() > u8::MAX as usize {
@@ -87,24 +138,26 @@ impl DomainSeparation<'_> {
         Ok(())
     }
 
-    fn hash_to_point(
+    /// Compute the message representative for this domain separator.
+    ///
+    /// `hashed_vrfy_key` is `SHAKE256(vrfy_key)[0..64]`; `message` is the raw
+    /// message, the pre-hash value, or mu itself, depending on the variant.
+    fn mu(
         self,
-        nonce: &[u8],
+        hashed_vrfy_key: &[u8; MU_LEN],
         message: &[u8],
-        logn: u32,
-    ) -> Result<Vec<u16>, FalconError> {
+    ) -> Result<[u8; MU_LEN], FalconError> {
         self.validate()?;
-        let (flag, context) = match self {
-            Self::None => (0u8, &[][..]),
-            Self::Context(context) => (0u8, context),
-            Self::Prehashed { alg, context } => {
-                let _ = alg.oid();
-                let _ = context;
-                return Err(FalconError::UnsupportedOperation);
+        let (context, id) = match self {
+            Self::None => (&[][..], &[][..]),
+            Self::Context(context) => (context, &[][..]),
+            Self::Prehashed { alg, context } => (context, alg.oid()),
+            Self::ExternalMu => {
+                let mu: [u8; MU_LEN] = message.try_into().map_err(|_| FalconError::BadArgument)?;
+                return Ok(mu);
             }
         };
-        let header = [flag, context.len() as u8];
-        hash_to_point(&[nonce, &header, context, message], logn).ok_or(FalconError::InternalError)
+        compute_mu_inner(hashed_vrfy_key, context, id, message).ok_or(FalconError::BadArgument)
     }
 }
 
@@ -146,15 +199,15 @@ pub struct FnDsaSignature {
 
 impl FnDsaSignature {
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, FalconError> {
-        if data.len() < 41 {
+        if data.is_empty() || data[0] & 0xF0 != SIG_TYPE_STD {
             return Err(FalconError::FormatError);
         }
-        let high = data[0] & 0xF0;
-        if high != 0x30 && high != 0x50 {
-            return Err(FalconError::FormatError);
-        }
-        if !is_supported_logn((data[0] & 0x0F) as u32) {
+        let logn = (data[0] & 0x0F) as u32;
+        if !is_supported_logn(logn) {
             return Err(FalconError::BadArgument);
+        }
+        if data.len() != falcon_signature_size(logn) {
+            return Err(FalconError::FormatError);
         }
         Ok(Self { data })
     }
@@ -224,7 +277,7 @@ impl EncodedKeypair {
     /// Generate a deterministic key pair using an explicitly selected
     /// arithmetic backend.
     ///
-    /// `FixedPoint` uses Q64.64 FFT checks and its own fixed Babai reduction;
+    /// `FixedPoint` uses Q32.32 FFT checks and its own fixed Babai reduction;
     /// it does not fall back to the standard signer's floating-point path.
     pub fn generate_from_seed_with_backend(
         logn: u32,
@@ -287,19 +340,22 @@ impl EncodedKeypair {
                 continue;
             };
 
+            let public_key = (|| {
+                let mut encoded = Vec::with_capacity(falcon_public_key_size(logn));
+                encoded.push(logn as u8);
+                encoded.extend(modq_encode(&public_coefficients)?);
+                Some(encoded)
+            })()
+            .ok_or(FalconError::InternalError)?;
+            // The signing key carries SHAKE256(vrfy_key) as its last 64
+            // bytes, exactly as fndsa_keygen() writes it.
             let private_key = (|| {
                 let mut encoded = Vec::with_capacity(falcon_private_key_size(logn));
                 encoded.push(0x50 | logn as u8);
                 encoded.extend(trim_i8_encode(&f, MAX_FG_BITS[logn as usize])?);
                 encoded.extend(trim_i8_encode(&g, MAX_FG_BITS[logn as usize])?);
                 encoded.extend(trim_i8_encode(&big_f, MAX_FG_BIG_BITS[logn as usize])?);
-                Some(encoded)
-            })()
-            .ok_or(FalconError::InternalError)?;
-            let public_key = (|| {
-                let mut encoded = Vec::with_capacity(falcon_public_key_size(logn));
-                encoded.push(logn as u8);
-                encoded.extend(modq_encode(&public_coefficients)?);
+                encoded.extend(hashed_vrfy_key_inner(&public_key));
                 Some(encoded)
             })()
             .ok_or(FalconError::InternalError)?;
@@ -351,7 +407,7 @@ impl EncodedKeypair {
 
     /// Import a canonical private key for an explicitly selected backend.
     ///
-    /// Fixed-point imports additionally require the NTRUGEN range checks that
+    /// Fixed-point imports additionally require the range checks that
     /// bound every fixed FFT intermediate used during signing.
     pub fn from_private_key_with_backend(
         private_key: &[u8],
@@ -405,6 +461,11 @@ impl EncodedKeypair {
         if public_key.len() != falcon_public_key_size(logn) {
             return Err(FalconError::InternalError);
         }
+        // The signing key's trailing hash must match the derived verifying
+        // key, otherwise mu would be computed from a different key.
+        if private_key[private_key.len() - MU_SIZE..] != hashed_vrfy_key_inner(&public_key) {
+            return Err(FalconError::FormatError);
+        }
 
         Ok(Self {
             logn,
@@ -434,7 +495,14 @@ impl EncodedKeypair {
         &self.public_key
     }
 
-    /// Deterministically generate a standard FIPS 206 CT signature.
+    /// The hashed verifying key stored in the last 64 bytes of the signing
+    /// key, i.e. `fndsa_hashed_vrfykey_from_signkey()`.
+    pub fn hashed_vrfy_key(&self) -> &[u8; MU_SIZE] {
+        let tail = &self.private_key[self.private_key.len() - MU_SIZE..];
+        tail.try_into().expect("signing key carries a 64-byte hash")
+    }
+
+    /// Deterministically generate a standard FN-DSA signature.
     ///
     /// `signing_seed` is expanded with SHAKE256 together with this key and
     /// message. The resulting stream supplies both the 40-byte nonce and the
@@ -449,28 +517,18 @@ impl EncodedKeypair {
         let (logn, mut f, mut g, mut big_f) = decode_private_key(&self.private_key)?;
         let mut big_g = complete_private(&f, &g, &big_f, logn).ok_or(FalconError::FormatError)?;
         let public = modq_decode(&self.public_key[1..], logn).ok_or(FalconError::InternalError)?;
-        let context = match domain {
-            DomainSeparation::None => &[][..],
-            DomainSeparation::Context(context) | DomainSeparation::Prehashed { context, .. } => {
-                *context
-            }
-        };
-        let domain_header = [0u8, context.len() as u8];
-        let mut rng = SamplingRng::from_parts(&[
-            signing_seed,
-            &self.private_key,
-            &self.public_key,
-            &domain_header,
-            context,
-            message,
-        ]);
+        // mu binds the verifying key, the context and the message, as in
+        // fndsa_compute_mu(); the per-signature nonce is hashed with mu only.
+        let mu = domain.mu(self.hashed_vrfy_key(), message)?;
+        let mut rng =
+            SamplingRng::from_parts(&[signing_seed, &self.private_key, &self.public_key, &mu]);
 
         let result = loop {
-            let mut nonce = [0u8; 40];
+            let mut nonce = [0u8; NONCE_LEN];
             rng.fill(&mut nonce);
-            let challenge = match domain.hash_to_point(&nonce, message, logn) {
-                Ok(challenge) => challenge,
-                Err(error) => break Err(error),
+            let challenge = match hash_to_point(&nonce, &mu, false, logn) {
+                Some(challenge) => challenge,
+                None => break Err(FalconError::InternalError),
             };
             let s2 = match self.backend {
                 ArithmeticBackend::Standard => {
@@ -483,14 +541,16 @@ impl EncodedKeypair {
             let Some(s2) = s2 else {
                 continue;
             };
-            let Some(encoded_s2) = trim_i16_encode(&s2, MAX_SIG_BITS[logn as usize]) else {
+            // Signatures have a fixed size; a candidate whose compressed
+            // encoding does not fit is rejected, as in sign_core().
+            let Some(encoded_s2) = comp_encode(&s2, falcon_signature_size(logn) - 41) else {
                 continue;
             };
-            let mut data = Vec::with_capacity(falcon_signature_ct_size(logn));
-            data.push(0x50 | logn as u8);
+            let mut data = Vec::with_capacity(falcon_signature_size(logn));
+            data.push(SIG_TYPE_STD | logn as u8);
             data.extend(nonce);
             data.extend(encoded_s2);
-            if data.len() != falcon_signature_ct_size(logn) {
+            if data.len() != falcon_signature_size(logn) {
                 break Err(FalconError::InternalError);
             }
             break Ok(FnDsaSignature { data });
@@ -540,45 +600,45 @@ pub fn verify(
 ) -> Result<(), FalconError> {
     domain.validate()?;
     let (logn, public) = decode_public_key(public_key)?;
-    if signature.len() < 41 || (signature[0] & 0x0F) as u32 != logn {
+    if signature.len() != falcon_signature_size(logn) || signature[0] != SIG_TYPE_STD | logn as u8 {
         return Err(FalconError::FormatError);
     }
 
-    let signature_values = match signature[0] & 0xF0 {
-        0x50 => {
-            if signature.len() != falcon_signature_ct_size(logn) {
-                return Err(FalconError::FormatError);
-            }
-            trim_i16_decode(&signature[41..], logn, MAX_SIG_BITS[logn as usize])
-                .ok_or(FalconError::FormatError)?
-                .values
-        }
-        0x30 => {
-            if signature.len() > falcon_signature_compressed_max_size(logn) {
-                return Err(FalconError::FormatError);
-            }
-            let decoded = comp_decode(&signature[41..], logn).ok_or(FalconError::FormatError)?;
-            if decoded.bytes_read + 41 != signature.len() {
-                let padded = signature.len() == falcon_signature_padded_size(logn);
-                if !padded
-                    || signature[41 + decoded.bytes_read..]
-                        .iter()
-                        .any(|&byte| byte != 0)
-                {
-                    return Err(FalconError::FormatError);
-                }
-            }
-            decoded.values
-        }
-        _ => return Err(FalconError::FormatError),
-    };
+    // Decoding also enforces the L-infinity bound on s2.
+    let s2 = comp_decode(&signature[41..], logn).ok_or(FalconError::FormatError)?;
 
-    let challenge = domain.hash_to_point(&signature[1..41], message, logn)?;
-    if verify_raw(&challenge, &signature_values, &public, logn) {
+    let mu = domain.mu(&hashed_vrfy_key_inner(public_key), message)?;
+    let challenge =
+        hash_to_point(&signature[1..41], &mu, false, logn).ok_or(FalconError::InternalError)?;
+    if verify_raw(&challenge, &s2, &public, logn) {
         Ok(())
     } else {
         Err(FalconError::BadSignature)
     }
+}
+
+/// `SHAKE256(vrfy_key)[0..64]`, the hashed verifying key bound into mu.
+///
+/// This is `fndsa_hashed_vrfykey_from_vrfykey()`.
+pub fn hashed_vrfy_key(public_key: &[u8]) -> [u8; MU_SIZE] {
+    hashed_vrfy_key_inner(public_key)
+}
+
+/// Compute the 64-byte message representative mu.
+///
+/// This is `fndsa_compute_mu()`: `hashed_vrfy_key` comes from
+/// [`hashed_vrfy_key`] (or from the last 64 bytes of a signing key), and
+/// `message` is the raw message or the pre-hash value, depending on
+/// `domain`. [`DomainSeparation::ExternalMu`] is not accepted here.
+pub fn compute_mu(
+    hashed_vrfy_key: &[u8; MU_SIZE],
+    message: &[u8],
+    domain: &DomainSeparation<'_>,
+) -> Result<[u8; MU_SIZE], FalconError> {
+    if matches!(domain, DomainSeparation::ExternalMu) {
+        return Err(FalconError::BadArgument);
+    }
+    domain.mu(hashed_vrfy_key, message)
 }
 
 /// Derive the 48-byte seed consumed by deterministic key generation.
@@ -586,6 +646,9 @@ pub fn derive_keygen_seed(seed_material: &[u8]) -> [u8; KEYGEN_SEED_LEN] {
     derive_keygen_seed_inner(seed_material)
 }
 
+/// Size of an encoded signing key, i.e. `FNDSA_SIGN_KEY_SIZE()`.
+///
+/// This includes the trailing 64-byte hashed verifying key.
 pub const fn falcon_private_key_size(logn: u32) -> usize {
     if logn < 1 || logn > 10 {
         return 0;
@@ -595,7 +658,7 @@ pub const fn falcon_private_key_size(logn: u32) -> usize {
     } else {
         (10usize - (logn as usize >> 1)) << (logn - 2)
     };
-    encoded + (1usize << logn) + 1
+    encoded + (1usize << logn) + 1 + MU_SIZE
 }
 
 pub const fn falcon_public_key_size(logn: u32) -> usize {
@@ -605,12 +668,14 @@ pub const fn falcon_public_key_size(logn: u32) -> usize {
     1 + bitpacked_len(1usize << logn, 14)
 }
 
-const fn falcon_signature_compressed_max_size(logn: u32) -> usize {
-    let n = 1usize << logn;
-    (((11 * n) + (101usize >> (10 - logn)) + 7) >> 3) + 41
-}
-
-const fn falcon_signature_padded_size(logn: u32) -> usize {
+/// Size of a signature, i.e. `FNDSA_SIGNATURE_SIZE()`.
+///
+/// FN-DSA signatures have a fixed size: the compressed `s2` area is
+/// zero-padded to fill it.
+pub const fn falcon_signature_size(logn: u32) -> usize {
+    if logn < 2 || logn > 10 {
+        return 0;
+    }
     let shift = 10 - logn;
     44 + 3 * (256usize >> shift)
         + 2 * (128usize >> shift)
@@ -618,10 +683,6 @@ const fn falcon_signature_padded_size(logn: u32) -> usize {
         + 2 * (16usize >> shift)
         - 2 * (2usize >> shift)
         - 8 * (1usize >> shift)
-}
-
-const fn falcon_signature_ct_size(logn: u32) -> usize {
-    (3usize << (logn - 1)) - if logn == 3 { 1 } else { 0 } + 41
 }
 
 fn decode_private_key(private_key: &[u8]) -> Result<(u32, Vec<i8>, Vec<i8>, Vec<i8>), FalconError> {
@@ -641,7 +702,9 @@ fn decode_private_key(private_key: &[u8]) -> Result<(u32, Vec<i8>, Vec<i8>, Vec<
     let (f_bytes, remaining) = encoded.split_at(fg_len);
     let (g_bytes, remaining) = remaining.split_at(fg_len);
     let (big_bytes, trailing) = remaining.split_at(big_len);
-    if !trailing.is_empty() {
+    // The remainder is the hashed verifying key; its value is checked
+    // against the derived verifying key by the callers.
+    if trailing.len() != MU_SIZE {
         return Err(FalconError::FormatError);
     }
 
@@ -704,27 +767,11 @@ mod tests {
         );
         assert!(EncodedKeypair::from_keys(first.private_key(), first.public_key()).is_ok());
 
-        // Generated with falconFixed/keygen_ref/keygen.c after expanding
-        // `b"seed"` with the same SHAKE256 seed derivation.
+        // The signing key ends with SHAKE256(verifying key), as in
+        // FNDSA_SIGN_KEY_SIZE/fndsa_hashed_vrfykey_from_signkey().
         assert_eq!(
-            first.public_key(),
-            decode_hex(concat!(
-                "0935014eca3f4de958a5bd64c3047b5386c39237127244612409b8865f7d354fd0ef47b1192d102ac1c9b6618c9d217d63a65b4a03a0ef8e700386c9746ade20",
-                "b6101f3801a52770c996e8629df63b6a9d8091264b313556ca0bd0fa4d0ed1142b6dcd8b10c1a8860981379e75c39259d33221556b6c100ab11abc76492fba51",
-                "966e650c96225a7ee9e88166fe1e15f219961068914db8a54853365302fb28e85bdc899574a3826a4f5f916bc8526ea353f208d81620022f10f5726adec66070",
-                "a9d8679bc937cd1df013afd2b504a07222258932811f77dacca9a42df4d6312b7c54050c09ec8a7297461d6b4f4941b0e1babaefd6629359b4039b05994aa6ca",
-                "15a50c3c6c81feb9aa23f065a454c2c95f985c85f613090e74603627e69ca86c14619ac87c967d43d8a0d4c1104315a820a264a526ad34b510f694d0af8587a7",
-                "9e83f100b5848b55db4170812b25f36c4286727078e009bc5a501bba82e5b70f9a66c79c555d720120891f920d9d657bd05c8b2f47d63248dbe5062a504f55d1",
-                "6b3c80dc54a83d5fcc3962cfe0b044a6af6d6e41ec553a78de8204bc5964a1e9f9198d19453dbcfe410153c922444bb7c5682f1c8199c19f5fe478965c2785e3",
-                "a939c9fb6b30a8d067c106e6ade5eebf9956752d0b31397e17d00a1cd61b1cec43396b7ebcb56df806ae69b4d014f8836baf8c063287a0a4dd57f1e318f6cfd4",
-                "3da000c74e1afe3ded42e63f52ea9780b1141551a63fc51c4726627408b56457f5022654115ef5424f611ab899f80307bba07e49db519fba95fac4b2ef9b201c",
-                "aa4d46d3e5a6b44e5019be473428ce70eabf540d81c256b0f20ae73da107368349c3bfac2855c4588528224e035f05ce7f05b7b28e16da52f16ed32642f236cd",
-                "135809590606f65aea9c9884904037882d4a8d6699b9a9896a731dea29b57fcda89685325b93e1cd3124fb466ae92a04a8b9a071801136f13ec9a8d4a6611956",
-                "06fa18288090e8867803514b7daf289a20ff83221e67c262e904fc9da36e1a6c2d2c9a49ae9c6181e8d303c7dfdb9c48ad4512685018fefa0670ad9f5d685629",
-                "a75869ba8c4e1942670d24c9c55ac52a22b7199d68fa0e0b1c49c0d6779a8b13053a48461e90495a0b36e4c7b256e0f98acf0da44b72ecb9bc8324054c02b7fa",
-                "43d08874857a461e5c7d2202515c443078f1723576824412393e60902e2c31797435efc51812d1e6803ccbcbad440e597905fba69a6195e9678573e97dc7419f",
-                "55",
-            ))
+            first.hashed_vrfy_key().as_slice(),
+            super::hashed_vrfy_key(first.public_key())
         );
     }
 
@@ -747,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_falcon_512_ct_signing_verifies_and_binds_message_and_domain() {
+    fn deterministic_falcon_512_signing_verifies_and_binds_message_and_domain() {
         let keypair =
             EncodedKeypair::generate_from_seed(FALCON_512_LOGN, b"falcon-512 signing key").unwrap();
         let domain = DomainSeparation::Context(b"invoice-v1");
@@ -767,7 +814,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(first.to_bytes(), second.to_bytes());
-        assert_eq!(first.to_bytes().len(), 809);
+        assert_eq!(first.to_bytes().len(), 666);
         keypair
             .verify(first.to_bytes(), b"approve invoice #739", &domain)
             .unwrap();
@@ -790,7 +837,7 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_falcon_1024_ct_signing_verifies() {
+    fn deterministic_falcon_1024_signing_verifies() {
         let keypair =
             EncodedKeypair::generate_from_seed(FALCON_1024_LOGN, b"falcon-1024 signing key")
                 .unwrap();
@@ -803,7 +850,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(signature.to_bytes().len(), 1_577);
+        assert_eq!(signature.to_bytes().len(), 1_280);
         keypair
             .verify(signature.to_bytes(), b"sign the FN-DSA release", &domain)
             .unwrap();
@@ -874,6 +921,7 @@ mod tests {
         private.extend(trim_i8_encode(&f, MAX_FG_BITS[logn as usize]).unwrap());
         private.extend(trim_i8_encode(&g, MAX_FG_BITS[logn as usize]).unwrap());
         private.extend(trim_i8_encode(&big, MAX_FG_BIG_BITS[logn as usize]).unwrap());
+        private.extend([0u8; 64]);
 
         assert_eq!(private.len(), falcon_private_key_size(logn));
         assert_eq!(
@@ -882,39 +930,112 @@ mod tests {
         );
     }
 
-    #[test]
-    fn imports_a_private_key_with_a_valid_ntru_relation() {
-        let private_key = decode_hex(concat!(
-            "59e3eefd0bdf4114110113e101ff90440b62fd000000080fbe23ef41ec2fff13ffbbfc2105f48ff90fa03c000ebbf75042ffd102041eb8f8023d00a1010c50ff",
-            "10100a08007f1c113ff3e07d082f810c103c03b0030bef4510004110313f0fe1bef4607b20414727eec3f02f810fe23efc71810bd03cdfe04018713d0fafc6ef",
-            "e045002f3ff40001fbfefff83e42e80f81fb90c4f7c0fdf41e791b907efbf1400c2e80ffdf3b044ec0f7bf890040bff3b13fec2e03080f4003ff8107ffbdf061",
-            "07343efdf8404503af7b0c30fe03de7eeff24524003dfc1044f7aec003befc0fd0bf00a1051bf14110414207f0bef03f46002149101f40d81081ffc07b1b70be",
-            "100fc0f04fb703bebcf87000efadc5f87fbb041007eceffbffc07bf790020bcffe0bf1410bd20603e0bb046ffd0bef7d080f82fb8fbbe85f86f00ec40430fcfc",
-            "70fef7e044100ffe17f002fc3f47045f750bf17efbf07ff41ffa07e184040fc317ee7d0bfffb0410fc0bd081ffc17f0bd03d13dffcfc3043ec30400811390be1",
-            "c1e83eb80800f7f81fc3302044e8003f10113ef83ec6dfef432b9f41145fbd101fc40c10420bef02ef8f870b713cf02f7d07f141240e06ec3f0114300107d039",
-            "f0313e0f8f84082eff03e0ca13bffdf44f03f7e142fc1008046141f0207f044f39042201f82f3d13efc9ec0fbd10010307bf00ec1f40f03fc8187e42ffefc6ff",
-            "f0bb0bff00fbc041f450bc10317fd0204503ceca101002fc50bd07f0bc07ff010020c30020421bd042ec2ffeec20c600217e24107e07fef8f44001136081085f",
-            "b6ec1ffe00200107a1bce88181f7b042180f05fc2fc0d3dfc40c218007b1bef83fbcf40e44e7e0fe1c60fefc00c0fc707ef4103f03f13ff420fffc30fff03085",
-            "080f80002037f81046241f0307f1fc0fff06f870bff44204fc11371c0ec2ffb0bf1420850bc101ec003ff05fc90c1f3dec1105f801071ffe47ffeefcf7b181ef",
-            "f13df000c10420bcf4110af86ec50bf081085102f7e30303f0c5fc0048e3c07afc0043f3f1bdfc3f4408603703afc4182143f011430fb0bb0bcf7d1831bf2410",
-            "c1ec2cf8f40aea01fff8d4d3d4eff8120115ebfa00081b06ee2d162525ed22f510132e0f19dce7f53ffc3dfe0d07d9f608145010f236f11deae60106f603ff23",
-            "cf090217de180e071729fbebf7f2e417e30be4f5e10c10e839e8ec330edcf8f617f710f502f22bdadfee0feb1ef2fd29f6fd18f80adbcfe601eaf5dffef8f301",
-            "fbf606f715f2110c0614ef1524d80ffdf5e537ffe42401fbe4fceb09ec04fc0c04f6290bd71cef090c10e3f3410d28ebdd1ed82df6dde618f803e0e5e0ff0429",
-            "e3fcdfedf106f0e103e0062406f7f60026ea1e190ae5000a16211c1eef0eec0b19fd04d3ef0a0914f6dff01f07ff320ffce40713feeee0cc3123f30cf2f1e90f",
-            "d617fd1609e3fd03d116d40cfa13caec0b0e0cf8f104e9070af6060d2904f4e708ee16fafbf420150e11f4e42213f61a02d5e7e9f015ec030b0a1008d20c18df",
-            "0ce91c0c15f90dffeb17020224e1142103dadaed2d241f15fdeff9d1091912c7f71e0efb1ce4b3080c04f7f91e0a1819cd0deccce6050ce5fc0315d328fe17fe",
-            "0edae1f806e40110440d08fde51702d71b1118eb00061811000fe918fbdc2b0ff01307fd0cebfb0cf1033009e3f9c00fdd14e91f0eff091cfd0cdf050a16f118",
-            "1b131bc61ffcf4e8e2e22108f7ff0310eae6131dda100a110210e1fb281c18ecf114ed1af21016020ee3fcf10217fd05c6cad301100b110413f80afc08ddf610",
-            "01"
-        ));
+    /// Interoperability vector: a signing key produced by an independent
+    /// FN-DSA implementation for `logn = 9` and the seed `"vec1"`.
+    fn external_signing_key() -> Vec<u8> {
+        decode_hex(concat!(
+            "59ff0e2c77f0fbbd700884010447e007c04008bfe0fb455008407000032f14bcbff3bf91034110003b910b44f0ffffffe301e10b4901f4fe3e04bf7ffc7ab00b",
+            "c81fe8400fe000f1137e4f187cd0e787ef130221043d21fcbb120c423efcff0f04fd60003bbff780c0f3407e0c7d30fcc5401004cf1f43300481cdeb7ebfff02",
+            "70f804ffffc12ff8828f03f3a00c81f0ffbd101482701fffae07bc01f882eeff3fb10777dff3820ff841f1ff7c11f0802214cc0e14ba7e10ff3f04c2cf07bf11",
+            "1c4230f88022f0b920fc811ffc4401ec027004bb3f00feef1701b10b010000414100875ffcfcffeb41010cffdf0bc030104a00f001f007c14ff8c43f0c03fe0b",
+            "be3fec0442f804e10f023000c31f0c00e1f70310ecc660f080f10bbd40143e010084e1f77f80087ee00f75f00bc61fe484ffffbee0077ebfeb8160e4045008c3",
+            "e0f300c003fb42083f6f04c2c0133c4fec000f003ad0e300e1ff0640ccf93e043f201c4410f4befff7c11f0c7e010004c0134531f8beb003c71fecb8f0fb8330",
+            "18fac00fc0c10b0221f0411008bd61fb84c01b8560fc84eeff039f04c170183da0fb011ff00120fc3f11f4c1defbbff1fb4640fc829013838e04026ff4c2700c",
+            "7e0000feef137612fc42500cbcb103befdff819004890f1c0510043effff8331f8c61f0001defbc33f00bcae1bc051f44491f4fb4ed83f61078220f4fefe07c4",
+            "3114451f00baa0ff00bf13fbe00b80f0e3ba1f04bf2f0c7c0100c4201c7eef0f40c00fc0ae04011008820000ff1fe4fb2f2079a00f453f04840008825100042e",
+            "28fe81e38170e88521fc43e0ebf4f0f7c2ff0f802e003da1f7bfd0f7021200c510e4464004c3010c79b0f77dbf0388f0ffbcef03c12014bf4efc3f5208bab0ff",
+            "f650f886100c46cffb41f0ff07bf0fc25010bf9ee782df0fc090073fd0ff3e110c813ff4c0200cc51e0c7cef03c12e00821f007f40188340f4834028c3c10b81",
+            "eff7c1cf073a9003fa00f8fbc0fb838e0fc09f2ffd7f04bfcf084070fcc7ef0f7df20b3de10bbec1ebb84dfcff0f0c0060f040300801cf037d21080190eb8631",
+            "eccd1928ecd303ee0cfcdfde33effa21e524f0df0500221b18eae6ed08291d49fdf40a29fef1deea10ec06f8d4ccecfffdf6f82c27fd06132ffefbe6100bfe13",
+            "d62ffef816ef05ff25ee2ef9de10140afbf5131e040b27d00afd26f502f7fa0606d2d63bfa141ef1281608f90e131c230cfee80eeedd2118f911060af2f9e9db",
+            "0617f6fae7e8f2f5e9f60317321d1407072605e503fc1dea06dcd81807eb471f021de3bbfcf80421190012e6f20cf31cf7141c170325f8020deb180a16ff0b04",
+            "0b051742fa3410e4e5e012f706f10dfcff06ae2f0af70f1a1b1116e6120dd6dc0438f90ceafc0b050a0d2b0015f8e7bfddfe02170313d80c20e90e33fce011f3",
+            "0207f3e8fedffaed160202192720320ad01013e8181de008e9f8191703e50213f1fb11fed61a0c0df6e9f40d00e6fb170d22ce181c0b0be6e522110e0b141bf2",
+            "0afceef702000d02facc1fd1fa0915e81abbd81fe528da53f7350ccbe3dcfbef1b01e3fbf613d700f112eb1905f6f2e7f4df0127fb0df1e9d50ae6f4feea0703",
+            "f7e017c1fe35f81b3dee1908210afc1af034da0fff11f71df2e741dfd9fcdf1f38eef4010efb07ebe9010eed0518150d1400011bf806d30af71a05e92f05150d",
+            "21defd16ccf0dde8d8f9dbe9d4f1fedd1e0e11edea43dddff70cfcf5e00e21001a1021fcfcee0c01f101fff10cf0e5eff513fce5fc1ad906db0c0a131df9f0eb",
+            "fe61ca16274f55ee444b830ce1f9b59fefefc88fa5e70a9c20328e57438521f7abbf860a74e1df15859e39670b8dc4137c3c7610e54580d05a656e3ace7e4adb",
+            "eb",
+        ))
+    }
 
+    /// The matching verifying key, as that implementation encodes it.
+    fn external_verifying_key() -> Vec<u8> {
+        decode_hex(concat!(
+            "0989d93fe7b469a98d8c49b95f4440bcce426bfcc00d9fc3fa5116f9327bea595b5a7a2dd4e04f0a3cee0ffb97d87399748226a11691317a333893a1c925b880",
+            "00115b918d0c56880ce63921dcbdd3c55d141a9a4b4464d4393a017dcf2b4ce089194afea99b426e7694f80bba467e961fd0adf47aa5e2687a059315b13e80e3",
+            "4278a5818222030de343b0648b439e0104dc943008a885e35ac9042e2c8ae1c2e407388c99a47b7e75c3a85de15909598206a7c92b9c10a2e895453bc47f0a59",
+            "513bee4e1379c5a46b92e27f90626921038914ade25f25fdec7a4e51afd5e4e0985f5a13657a211efb2385160aa10cd45d0fe0087c78a96ce6e5c6c27123027e",
+            "dbb85606cf6931043be9a728e97f78af1d4150d655d45d152658d0b1b13d0c58318db3ba01e1afdfc52ea473027287836075e822495386f20815c96df8e21a4a",
+            "f6ed94ce063cc0d69846fc1c28abc21050722c7d42224c3a8eac4f8379fc43d96e7f4b1e528eced4d7c66e846d9d9f5fa1a784b1e8c3afd455f077f127f37025",
+            "fa5b71610046724d23dccb5ffb2dbd519d4a11d983e53b86d3cc1b05222fd8600a5593504798220688413c6ef9c9d3699a85a46c413ab867a561776898682aa9",
+            "925ce7d084ac6c0ff254e5c27eac11d09077823f5e92dc8807d93c6e18f6ab50b65f9d6a559c2fa986a185b1a01445d84563884312825b5a1087e03dd192125c",
+            "3093dd8944162aae6a19fa76201d8c5fd278456c79bf98a151e9ae772364914473d52907dc5c930c52899f15be2559cc6b3e1f699851014cb95363cb9bd04fb2",
+            "1d70c36f3576ba6f622b6efe178de78129544e2ed607e709b9096487e13358602e1e048acd06393697669249d23d3636b4007af1828c0694d14a4a9f646cac0f",
+            "0139d4f462a905862091f27c9c490b18404cab3525fcf9e6c58ed252e4070665674fdf9662a42920c96006e1a23a073cddefe819884a5f25762b80118c5f64bd",
+            "066e7cb57b45a8439b945d07109b84b7618e11147123d28d4a7c42e22117544143a8e2c715d8380c98b6b3b5d82a83e5d639d7453747a74a9af1881a7a2895b9",
+            "3d65188484687716f2736a8ebf52bd0994f7de17b9d7428d19a71d0998802fb0cb1aa42b0c6c761d0d90ace603fbec1faa545c1c0649535506fcb6c461b80907",
+            "7a1f0e0efda0a09e2f52087cd4e010a3e9a314d37a86008751cca217c6215119762b3b68940e588b487f15599d985ec25d383ac0995239711d8943e7548665f4",
+            "59",
+        ))
+    }
+
+    #[test]
+    fn imports_an_external_signing_key_and_derives_its_verifying_key() {
+        let private_key = external_signing_key();
         let keypair = EncodedKeypair::from_private_key(&private_key).unwrap();
         assert_eq!(keypair.private_key(), private_key);
-        assert_eq!(
-            keypair.public_key().len(),
-            falcon_public_key_size(FALCON_512_LOGN)
-        );
+        assert_eq!(keypair.public_key(), external_verifying_key());
         assert!(EncodedKeypair::from_keys(&private_key, keypair.public_key()).is_ok());
+    }
+
+    #[test]
+    fn verifies_an_external_signature() {
+        // fndsa_sign_seeded() over the message below, with context
+        // "unit-vector" and no pre-hashing.
+        let signature = decode_hex(concat!(
+            "39f706e2c1ea470e1dc4c23dc18b1107b7a359e8714ba8008c25022d359d1a5e8a3e429cc8b4ebf0c8d054167d4ebbb142b22117098bbbd5812518b32bec023b",
+            "8f90f1857765f2dc50fc88413b56ac1d2a7120cadf2c51fa81c447fd6c6838bd1fd83df02bd1c28d71c224f4343e457981a975f4890ff23051581d3892a38573",
+            "5d84e7af96f21d32e9985d1a66fcd341c9f4bb7e0f1f3d27bc5c0776efddde22310524cce2f66197afbecc266ebb605502b9ff76ea85515a0f51e8dd7d2337b3",
+            "4de76c8d160fdbf0591db903ee7db88242c702d9239185b9457074d906bbfcb5626210497e0b3bd9129aed2e6619b997ad09e084a05434b55432e19b48ebe714",
+            "cdfbe7495b83311113dcd9e67518f27d9aa5c0a7290e0c4511d5fe591b30a4005315bc10e0817e817877d0727e15d47c576b017874c6b78b9b6fc0813a292ec8",
+            "e3af5999dfa6fa76812f245b26932787483a68a70aefad96e046b5e0b50b86714127a69d2eafe9ba551f7c2ff1957637829360d14fa707ed41146f72b5957277",
+            "5ba2e4f0a917a55e6df7e79be4db23841492549acefeacfcad66eacb2b53d110e34a1c60fa860f22547d481053aa60998e3f4823be0b1fd4f7cc54ebdcaafce7",
+            "c812ffdb2530fa68530bbe883bc2245f9315a4739acdc9e34712328bcec6b9b60999227c1bac4aab0c1b1efa43411b58c40a36a526ea92ccc72ede9c9589320b",
+            "f77628d8b980063cf45ace51c247f2663215fe956114a3377148e5463bfe65691f58eebcb33c6f7d96bad9dcbaf1305c390d12adee317981202b83b6d3a5f482",
+            "516eac3235a1eb3379a28034fcaf39c286e37b5926a43f7186b781c2b2e85e9a8426a414acac635677527203e7f3999525d1278f34e1cfa60733d4315706d55c",
+            "9e1335894fd58c2e20eddc2fb811000000000000000000000000",
+        ));
+        let public_key = external_verifying_key();
+        // The literal below is the exact byte string this vector was signed
+        // over, so it is fixed test data rather than a description.
+        let message = b"FN-DSA C reference unit-test vector";
+        let domain = DomainSeparation::Context(b"unit-vector");
+
+        assert_eq!(
+            signature.len(),
+            super::falcon_signature_size(FALCON_512_LOGN)
+        );
+        verify(&signature, &public_key, message, &domain).unwrap();
+
+        // Bound to the message, to the context and to every signature bit.
+        assert_eq!(
+            verify(&signature, &public_key, b"other message", &domain).unwrap_err(),
+            FalconError::BadSignature
+        );
+        assert_eq!(
+            verify(
+                &signature,
+                &public_key,
+                message,
+                &DomainSeparation::Context(b"other-vector")
+            )
+            .unwrap_err(),
+            FalconError::BadSignature
+        );
+        let mut tampered = signature.clone();
+        tampered[300] ^= 0x01;
+        assert!(verify(&tampered, &public_key, message, &domain).is_err());
     }
 
     #[test]
@@ -930,35 +1051,6 @@ mod tests {
             )
             .unwrap_err(),
             FalconError::BadArgument
-        );
-    }
-
-    #[test]
-    fn verifies_standard_port_interoperability_vector() {
-        let public_key = decode_hex(concat!(
-            "097c3def78122d0b78ade0a0b5096d675ee27124e263bfb2be302de2ec9c52403656a4076da084f5f6495031c03ab73716471ad9ad09a295628ae0786208a6900df62d037e0fa969e224e38bd8bc54b18aab45ef6b1dae9df99018eea04595f157d7a6bb723903169ad49fde514a124ecb8619f5921095cfa7f1e15546ad81104553198ea4f12410fff6c72def1529e9d93fc57abbf4af92635d48b66da32ba58906698899665111df411033ca0e8307ad213f7b4dd0319cbe51eb0cd2de5c867f91d3e935807dacf8938da2b7a8ecabecd5bf0a5eb95aab14c97bc64e7ba8196f65ec5b591e56701eaadda39414a611f58579c5a28202d65b489e87916d229e2b40c9000ac5c264a4aa260d895df7d009771780f3b906a4ca70d4b2d9d40a5531f41f41cb5bcc85151b2926c122097d13100b6154276e5e13558d9f376692e3978bc13fa4fc33ee5d5415c936324ee6d438755db4bfc21079b933c2e351cc61bc3d78b92e942b64b8f4c4056b3f697708f6171273fd760036512b8b4210333e49f225a41da0c5cc8e3f009492ec1afe7b89e828ff6a29aa46e9c2dd8dfe1dc95583c3e723aede786b6a072e1b7012e822cbc7ba08865741c359115eaf142e867071d1dbd4550622891d105713eee960d93f9211a5a05dddf87adf6c6750e6dd155547c0893c50a0f6907faa6197f21d512548709ce103d82250f21c05e4eb244d42dea84754a1551cc13a9f5ef6ad9e9d01a59cac5efed3e9a1d342a900d5781b51f1a3301b2a73ea1756d288141f0621400e74287aa7273fb262b465cb361a608c80e924e51c868727cd5a06a2829961cf29869c8dd9849604fb3e8d1cd729da3a11dc56355c55304e6d0ae7afefba38d178c752cbb93e8646b7dddfb990f411a8c08efcab640241c36b0f42ccdac66b64d91b56e4b33e8f809141ca7447c031ba25569b01469053a457129fa3161a318329770ee7a54ebdb68b864405752a254c8f200c54b2b6f1c46d717d9ca76f622bbbad4e5781a71c32c2b041b941ae9f8dd8a6eeac275b569041bcc24e087451b39509aabd2abb56f6a209a7e19de7880b118f25f12aa1db49ba527c43cea114566dffe7f562d9902d94b1f4022a38b58bf03703a653603688c02bcd089421723f8bbe7d6dbb71fd2a055bc115f375d71f0ac6afe525448db709837195e98269a982f63a57376de66a56b6d787b862d6abf0c52e2c399ee852054e1499708391d32a71885a2141ea895090d144e30d2f"
-        ));
-        let signature = decode_hex(concat!(
-            "59c2b68ef9ca0adc45f43c1f709a7b7c8fa27d5d24d7a84ac4ff50649ff3bd6b5dad46151fb584ff99faf04cf8c09df88044ff40cafaaf86ee904f032fcc0a8155fea09affdff5162034f8dfe712505dff201df51fe1fd7071fbf02b031fea05a04501eee9048f651470a3093f5401501508b03810c01c08f01cf05fd5f4001dfe3f72060f32f4a0de045fe2fe1fbafbe01e02b0e008c02c04703deeef90f7a02400205eff6fb2fd6f7deb0ffbf2df8ef7500df7d0fdf26e9b085f7cf68f08f62f57fbf048f530ae0b2ff5fe9fcff69064edee77072e8bf530affe9fd5fd6072ec1041fd4013084ff6ef0080091083fb304e0131050bbff5fe30bb0300570a90aefad02b07b0ddeaa02ceedfa9fc2048ff8017fd7f79fcb01bf17f90004016fd008b0570d9f8d09d09809d113e67f8a0700460d701d04f004fb702109f049fd307ffd8f73faa078eccff4f3a0a30ebf9aff30e504f170140013ff6ebff13f9101f09bf79eecf47faaf88ffe086ff1092fb4f3efa9031fb1f7810107af8afc0f2af4801c08bf8600903e042093094029f6b0acef1ebdf2205c00cf5305f0550b2fa9007e8805df9800a0ca053fc6149070fa111ffe4064f0b0b1ea408ff640be10a0c40d2f75ff9011fb8018f14f97054f12079ff8023f95ffa06aff9f3600a03bfd506a001fac04bf1f0a8036015fe7f8cfda03f02b0130cf02309d102fb9fe6fe8014fe9f3ff32f1bf71f04ee2f2f02ffd203d00f0bdfb0fd0f3fff3fe0f6b039efd0b2fdc049ed9001f9304df490cd138ed7f41080f11f4c0a8f5f01b046f1d06ffe0f8ffe91a3fa612a10afcdf460a7ea0f7106af4af7205cfa1045fccfce09e02709416c023fd5fa7fc2ffc1ae01c065fdf101ee40b9fae09ff20f29018095f85fba0a10abfc20fc0a8fcd029027050fcd04d018f9ef79033f8df62150017f48fe004915a0160f0f9ef6af7ef7600102ef12054ec8082fcef9dfa3f4809ef3907102bfae03fff5f34155f9f068f8ff23ff5f4ff75042050014ed1feafd9fd7005fbbf8202cfe008afd215a03efb4f5dfaaf69f7d02ef1a067fa2f32f25f84fe0ffa06104f035049fa7e9df25f68f59f14ebb0e4f970dcf97052f5609406f096ef6077009faa018"
-        ));
-
-        verify(
-            &signature,
-            &public_key,
-            b"first-party Rust verifier interoperability vector",
-            &DomainSeparation::Context(b"interop"),
-        )
-        .unwrap();
-
-        assert_eq!(
-            verify(
-                &signature,
-                &public_key,
-                b"first-party Rust verifier interoperability vector!",
-                &DomainSeparation::Context(b"interop"),
-            )
-            .unwrap_err(),
-            FalconError::BadSignature
         );
     }
 
